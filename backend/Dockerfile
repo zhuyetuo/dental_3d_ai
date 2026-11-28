@@ -5,7 +5,9 @@ ARG REGISTRY=docker.io
 ARG BASE_IMAGE=${REGISTRY}/library/python:3.12-slim
 FROM ${BASE_IMAGE}
 
-ENV PIP_NO_CACHE_DIR=1 PYTHONUNBUFFERED=1
+# pip 源：容器里默认直连 pypi.org，国内很慢（部署时依赖层常卡 40 分钟）；国外机器构建时 --build-arg PIP_INDEX_URL=https://pypi.org/simple
+ARG PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/
+ENV PIP_NO_CACHE_DIR=1 PYTHONUNBUFFERED=1 PIP_INDEX_URL=${PIP_INDEX_URL}
 WORKDIR /app
 
 # CPU 版 PyTorch：深度分割模型（DEEP_MODEL）和生成模型（GEN_MODEL、RADIAL_MODEL）在 worker 里推理用。
