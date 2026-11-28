@@ -25,7 +25,7 @@ from scipy.spatial import cKDTree
 
 try:  # 没装 torch 时退回 trimesh
     import torch
-except ImportError:  # pragma: no cove
+except ImportError:  # pragma: no cover
     torch = None
 
 _PAIRS = 500_000  # 一批最多算多少对 (点, 三角形)。一对要占几百字节的中间结果，多进程评估时每个进程都占一份显存

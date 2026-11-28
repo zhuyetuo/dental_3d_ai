@@ -578,9 +578,12 @@ def generate_prep_crown(
             outer.vertices[far] = outer.vertices[far] + (dirs * amount[:, None])[far]
         # 平滑推法在个别地方方向会互相抵消（16 号示例最薄 −1.2 mm 推不出来），旁边被一起推的顶点也可能被推薄：
         # 全部可动顶点再查一次，还不够厚的按原来的办法逐点推，保证不比原来差
+        nfold("  补厚-平滑推后")
         t_all = _signed_thickness(outer.vertices[far], inner)
         cand = np.zeros(nv, bool)
         cand[np.flatnonzero(far)[t_all < prefs.crown_thickness + 0.05]] = True
+        if dbg:
+            print(f"        逐点补: {int((t_all < prefs.crown_thickness - 1e-4).sum())} 个偏薄，最薄 {t_all.min():.3f}", flush=True)
         if not cand.any():
             return
         for _ in range(12):
@@ -599,22 +602,50 @@ def generate_prep_crown(
         elif tidy == "unfold":
             _unfold(outer, far)
 
+    dbg = os.environ.get("PREP_DEBUG")
+
+    def nfold(tag):  # PREP_DEBUG=1：打印每一步之后外表面的尖棱 / 翻折数和离颈缘的分布（找翻边是哪一步出来的）
+        if dbg:
+            fn = outer.face_normals
+            adj = outer.face_adjacency
+            dot = (fn[adj[:, 0]] * fn[adj[:, 1]]).sum(1)
+            dm_e = dmarg[outer.face_adjacency_edges[dot < 0]].mean(1)
+            hist = np.histogram(dm_e, bins=[0, 0.5, 1.0, 1.5, 2.0, 3.0, 99])[0].tolist()
+            print(f"      {tag:24s} >90° {int((dot < 0).sum()):4d}  >120° {int((dot < -0.5).sum()):4d}  离颈缘 0/.5/1/1.5/2/3: {hist}", flush=True)
+
+    # 邻接推力在可动区边上渐变（离不动带 ramp_w mm 内从 0 平滑升到 1），不在交界处拉出台阶
+    ramp_w = float(os.environ.get("PREP_CONTACT_RAMP", "1.0"))
+    contact_ramp = None
+    if ramp_w > 0:
+        x = np.clip((dmarg - (gap_taper + 0.5)) / ramp_w, 0.0, 1.0)
+        contact_ramp = x * x * (3 - 2 * x)
+    nfold("补厚前")
     enforce_thickness()
+    nfold("补厚1")
     smooth_creases()
+    nfold("平滑1")
     occlusion: dict = {}
     if antagonist is not None:
         occlusion, occlusion_warnings = adjust_occlusion(outer, antagonist, np.asarray(up, dtype=float), prefs.occlusion_distance, far)
         warnings += [f"{fdi} {w}" for w in occlusion_warnings]
     # 邻接不做平滑：前磨牙邻面颈缘线高，接触点就在分界上方 1–2 mm，平滑会把推力抹掉（评分卡上邻接间隙变成 +0.2 mm）
-    contacts, contact_warnings = adjust_contacts(outer, neighbors, prefs.contacts_distance, far)
+    nfold("咬合1")
+    contacts, contact_warnings = adjust_contacts(outer, neighbors, prefs.contacts_distance, far, ramp=contact_ramp, iterations=24)
+    nfold("邻接1")
     smooth_creases()
+    nfold("平滑2")
     enforce_thickness()  # 退开邻牙、平滑时可能变薄，再补一次厚度
+    nfold("补厚2")
     # 平滑会把邻接处刚推出来的小鼓包也抹掉（评分卡上近中没接触的牙 21% → 45%）：再调一次邻接
-    contacts, contact_warnings = adjust_contacts(outer, neighbors, prefs.contacts_distance, far)
+    contacts, contact_warnings = adjust_contacts(outer, neighbors, prefs.contacts_distance, far, ramp=contact_ramp, iterations=24)
+    nfold("邻接2")
     smooth_creases()
+    nfold("平滑3")
     enforce_thickness()  # 第二次退开邻牙、平滑也可能变薄（评分卡上个别磨牙最薄 0.12 mm）
+    nfold("补厚3")
     if antagonist is not None:  # 邻接、补厚度都可能又顶到对颌：最后再磨一遍（只磨不抬），和缺失牙流程一样
         again, _ = adjust_occlusion(outer, antagonist, np.asarray(up, dtype=float), prefs.occlusion_distance, far, lift=False)
+        nfold("咬合2")
         occlusion["occlusal_clearance_mm"] = again.get("occlusal_clearance_mm")
         occlusion["occlusal_reduction_mm"] = round(occlusion.get("occlusal_reduction_mm", 0.0) + again.get("occlusal_reduction_mm", 0.0), 3)
     after = _signed_thickness(outer.vertices[far], inner) if far.any() else np.array([np.inf])

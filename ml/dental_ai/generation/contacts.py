@@ -3,7 +3,7 @@
 对每颗邻牙迭代：
 1. 牙冠表面每个可动顶点到邻牙表面的有符号距离（沿邻牙表面法向，邻牙外为正、穿入为负）；
 2. 取最小值 d_min 和对应的接触点 c；与目标的差 Δ = d_min − target；
-3. 接触点附近的顶点按高斯权重沿“朝向邻牙”的方向移动 Δ（Δ > 0 时靠近，< 0 时退开）；
+3. 牙冠靠邻牙这一侧沿“朝向邻牙”的方向整体拉长 / 缩回 Δ（Δ > 0 时靠近，< 0 时退开），权重沿这个方向单调、横向高斯衰减；
 4. 直到 |Δ| 足够小。
 
 颈缘、底边附近的顶点不动（由调用方通过 movable 指定），所以不会破坏和底面、组织面的缝合。
@@ -105,6 +105,11 @@ class _Overlap:
         ib = np.floor(points @ self.b / self.cell).astype(int)
         return list(zip(ia.tolist(), ib.tolist()))
 
+    def depth(self, points: np.ndarray) -> np.ndarray:
+        """每个点沿邻牙方向越过邻牙表面多深（> 0 = 越过；那条线上没有邻牙时为 −inf）。和评分卡量“挤进邻牙”的口径一样。"""
+        s = points @ self.axis
+        return np.array([s_i - self.near.get(key, np.inf) for key, s_i in zip(self._cells(points), s)], dtype=float)
+
     def crossed(self, points: np.ndarray, tolerance: float = 0.02) -> np.ndarray:
         s = points @ self.axis
         return np.array([s_i > self.near.get(key, np.inf) - tolerance for key, s_i in zip(self._cells(points), s)], dtype=bool)
@@ -119,13 +124,39 @@ def adjust_contacts(
     iterations: int = 12,
     tolerance: float = 0.01,
     max_gap: float = 3.0,
+    ramp: np.ndarray | None = None,
 ) -> tuple[dict[int, float], list[str]]:
-    """原地修改 crown.vertices。返回 ({邻牙: 调整后的最小有符号距离}, 警告)。"""
+    """原地修改 crown.vertices。返回 ({邻牙: 调整后的最小有符号距离}, 警告)。
+
+    ramp：可动顶点的推力系数（0–1，按顶点）。可动区紧挨着不动的颈缘带，推 1 mm 以上时交界处被拉出台阶、
+    网格翻折（46 号邻面角）：靠近不动带的顶点推力渐变到 0。接触点本身系数小于 1 时多迭代几次也能到位。"""
     result, warnings = {}, []
     idx = np.nonzero(movable)[0]
+    rw = np.ones(len(idx)) if ramp is None else np.asarray(ramp, float)[idx]
     if len(idx) == 0:
         return result, ["没有可调整的顶点，跳过邻接调整"]
     sigma2 = (radius / 2) ** 2
+    stretch = os.environ.get("CONTACT_MODE", "stretch") == "stretch"
+
+    def weights(contact, toward, delta):
+        if stretch:
+            # 整个邻面一侧沿接触方向“拉长”：沿 toward 的坐标 s（接触点为 0，往牙冠里为负）上从 −L 到 0 平滑升到 1，
+            # 位移随 s 单调，任何一条沿 toward 的线上顶点顺序不变 → 不会翻折。横向（颊舌、咬合龈向）按宽高斯衰减。
+            # 原来在接触点放一个 σ = 1 mm 的高斯鼓包：接触点常在边缘嵴角上，拉 1–1.4 mm 拉出一片薄翼（46 号邻面角翻边）
+            rel = crown.vertices[idx] - contact
+            s = rel @ toward
+            L = max(2.0, 2.0 * abs(delta))
+            a = np.clip(1.0 + s / L, 0.0, 1.0)
+            a = a * a * (3 - 2 * a)
+            q2 = (rel ** 2).sum(axis=1) - s ** 2
+            sl = float(os.environ.get("CONTACT_LATERAL", "2.0"))
+            return a * np.exp(-q2 / (2 * sl * sl)) * rw
+        # 原来的：接触点上 σ = 1 mm 的高斯鼓包（CONTACT_MODE=gauss）
+        return np.exp(-((crown.vertices[idx] - contact) ** 2).sum(axis=1) / (2 * sigma2)) * rw
+
+    # 越过邻牙超过 guard 才回缩，缩到还越过 guard_to（缩到 0.02 时没接触的牙 26% → 37%，比压进更糟）
+    guard = float(os.environ.get("CONTACT_GUARD", "0.1"))
+    guard_to = float(os.environ.get("CONTACT_GUARD_TO", "0.05"))
     for fdi, surface in neighbors.items():
         d_min = np.inf
         check = _Overlap(crown.vertices[idx], surface)
@@ -148,7 +179,7 @@ def adjust_contacts(
                 break
             contact = crown.vertices[idx[k]]
             toward = -normals[k]  # 邻牙法向朝外，朝向邻牙就是反方向
-            w = np.exp(-((crown.vertices[idx] - contact) ** 2).sum(axis=1) / (2 * sigma2))
+            w = weights(contact, toward, delta)
             if os.environ.get("CONTACT_PUSH", "fixed") == "normal":  # 试过：邻接压进邻牙 0.26 mm、翻折更多，默认不用
                 # 每个顶点沿自己的法向挪（只取朝邻牙方向的分量）：相当于局部偏移曲面。整片沿同一个方向推，
                 # 在邻面和咬合面交界的弯处会把网格挤皱（网页上 46 号邻面角上的皱褶）
@@ -157,6 +188,19 @@ def adjust_contacts(
                 crown.vertices[idx] = crown.vertices[idx] + (w * delta * proj)[:, None] * vn
             else:
                 crown.vertices[idx] = crown.vertices[idx] + (w * delta)[:, None] * toward
+        # 沿邻牙方向逐条线核对：最小距离只看得见“最近点可靠”的顶点，邻牙标签边界旁边的顶点（记成 +inf）整侧拉长时
+        # 会一起越过邻牙（评分卡上挤进 > 0.1 mm 的牙 30% → 40%）。哪条线越过超过 guard，就从那个点往回缩
+        if guard > 0 and np.isfinite(d_min) and d_min <= max_gap:
+            for _ in range(8):
+                dep = check.depth(crown.vertices[idx])
+                j = int(np.argmax(dep))
+                if not dep[j] > guard:
+                    break
+                back = dep[j] - guard_to
+                w = weights(crown.vertices[idx[j]], check.axis, back)
+                if w[j] < 0.1:  # 这个点挨着不动的颈缘带，缩不动
+                    break
+                crown.vertices[idx] = crown.vertices[idx] - (w * back)[:, None] * check.axis
         result[fdi] = round(d_min, 3) if np.isfinite(d_min) else None
         if np.isfinite(d_min) and d_min <= max_gap and abs(d_min - target) > 0.05:
             warnings.append(f"与 {fdi} 的邻接距离 {d_min:.2f} mm，未达到目标 {target:.2f} mm")
