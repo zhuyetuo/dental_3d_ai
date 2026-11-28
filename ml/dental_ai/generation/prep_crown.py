@@ -541,34 +541,54 @@ def generate_prep_crown(
     neighbors = {f: tooth_mesh(mesh, without, f) for f in (target.mesial, target.distal) if f is not None}
 
     def enforce_thickness():
+        # 只在第一轮查全部可动顶点；这一步里顶点只会往外推（只会变厚），所以后面几轮只复查一开始就离冠厚不到 0.3 mm 的顶点
+        # （46 号示例一颗牙冠原来要查 45 次全部顶点，占一半时间）
+        nv = len(outer.vertices)
+        t0 = _signed_thickness(outer.vertices[far], inner)
+        cand = np.zeros(nv, bool)
+        cand[np.flatnonzero(far)[t0 < prefs.crown_thickness + 0.3]] = True
+        if not cand.any():
+            return
+        first = True
         for _ in range(8):
-            t, normals = _signed_thickness(outer.vertices[far], inner, return_normals=True)
+            if first:
+                t = t0[cand[far]]
+                _, normals = _signed_thickness(outer.vertices[cand], inner, return_normals=True)
+                first = False
+            else:
+                t, normals = _signed_thickness(outer.vertices[cand], inner, return_normals=True)
             # 每次最多外推一个冠厚；沿组织面在最近点处的法向推（一定让厚度增加）。
             # 用外表面自己的顶点法向不行：折叠、补洞处法向朝里，越推越薄，真实口扫上推出了 10 mm
             deficit = np.clip(prefs.crown_thickness - t, 0.0, prefs.crown_thickness)
             if deficit.max() <= 1e-4:
                 break
             # 逐顶点各推各的会推出尖刺（侧面毛刺）：推的量先在周围 2 圈取最大、再平滑，推出来是一块平滑的鼓包
-            push = np.zeros((len(outer.vertices), 3))
-            push[far] = normals * deficit[:, None]
-            mag = np.zeros(len(outer.vertices))
-            mag[far] = deficit
+            push = np.zeros((nv, 3))
+            push[cand] = normals * deficit[:, None]
+            mag = np.zeros(nv)
+            mag[cand] = deficit
             mag = _ring_max(outer, mag, 2)
             dirs = _smooth_field(outer, push, ~far, iters=10)
             dn = np.linalg.norm(dirs, axis=1, keepdims=True)
             dirs = np.where(dn > 1e-9, dirs / np.maximum(dn, 1e-9), 0.0)
             amount = _smooth_field(outer, mag, ~far, iters=6)
-            full = np.zeros(len(outer.vertices))
-            full[far] = deficit
+            full = np.zeros(nv)
+            full[cand] = deficit
             amount = np.maximum(amount, full)  # 平滑不能把该推的量抹小（评分卡上最小厚度掉到 0.07 mm）
             outer.vertices[far] = outer.vertices[far] + (dirs * amount[:, None])[far]
-        # 平滑推法在个别地方方向会互相抵消（16 号示例最薄 −1.2 mm 推不出来）：还不够厚的点按原来的办法逐点推，保证不比原来差
+        # 平滑推法在个别地方方向会互相抵消（16 号示例最薄 −1.2 mm 推不出来），旁边被一起推的顶点也可能被推薄：
+        # 全部可动顶点再查一次，还不够厚的按原来的办法逐点推，保证不比原来差
+        t_all = _signed_thickness(outer.vertices[far], inner)
+        cand = np.zeros(nv, bool)
+        cand[np.flatnonzero(far)[t_all < prefs.crown_thickness + 0.05]] = True
+        if not cand.any():
+            return
         for _ in range(12):
-            t, normals = _signed_thickness(outer.vertices[far], inner, return_normals=True)
+            t, normals = _signed_thickness(outer.vertices[cand], inner, return_normals=True)
             deficit = np.clip(prefs.crown_thickness - t, 0.0, prefs.crown_thickness)
             if deficit.max() <= 1e-4:
                 break
-            outer.vertices[far] = outer.vertices[far] + normals * deficit[:, None]
+            outer.vertices[cand] = outer.vertices[cand] + normals * deficit[:, None]
 
     # 补冠厚、邻接都会在弯处挤出皱褶（46 号示例补冠厚一步 +150 处尖棱，邻面角上看得见）：每一步之后皱褶处局部 Taubin 平滑
     tidy = os.environ.get("PREP_TIDY", "taubin")
