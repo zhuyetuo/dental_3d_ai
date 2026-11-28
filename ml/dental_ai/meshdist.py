@@ -25,7 +25,7 @@ from scipy.spatial import cKDTree
 
 try:  # 没装 torch 时退回 trimesh
     import torch
-except ImportError:  # pragma: no cover
+except ImportError:  # pragma: no cove
     torch = None
 
 _PAIRS = 500_000  # 一批最多算多少对 (点, 三角形)。一对要占几百字节的中间结果，多进程评估时每个进程都占一份显存
@@ -221,7 +221,10 @@ def _closest_point(surface, points, k, dev):
                 todo = todo[found[todo] > dc2[:, -1] - r_max]
             if len(todo):
                 # 这些点（多半离曲面较远）改查“中心在 已找到的距离 + 最大半径 以内”的全部三角形：真正的最近三角形一定在里面
-                lists = tree.query_ball_point(points[todo], found[todo] + r_max, workers=_WORKERS, return_sorted=False)
+                # 剩下的点不多时单线程查：workers=-1 在这台 50 核的机器上每次起 50 个 Python 线程，起线程、等线程比查询本身还慢
+                # （一颗牙冠等锁 26 秒）
+                lists = tree.query_ball_point(points[todo], found[todo] + r_max, workers=1 if len(todo) < 50_000 else _WORKERS,
+                                              return_sorted=False)
                 count = np.array([len(x) for x in lists])
                 order = np.argsort(count)
                 s = 0
