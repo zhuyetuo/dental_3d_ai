@@ -11,9 +11,14 @@ WORKDIR /app
 # CPU 版 PyTorch：深度分割模型（DEEP_MODEL）和生成模型（GEN_MODEL、RADIAL_MODEL）在 worker 里推理用。
 # 放在复制代码之前：改代码不用重新下载 200 MB 的 torch
 RUN pip install --retries 10 --timeout 60 torch --index-url https://download.pytorch.org/whl/cpu
-COPY ml /src/ml
+# 先只装依赖（读 ml/pyproject.toml 的 dependencies），再复制代码：改代码不用重新下载依赖
+# （原来改一行代码这一层也要重装，镜像站慢的时候一次部署卡 40 分钟）
+COPY ml/pyproject.toml /src/ml/pyproject.toml
 COPY backend/requirements.txt /tmp/requirements.txt
-RUN pip install /src/ml -r /tmp/requirements.txt
+RUN python -c "import tomllib; d = tomllib.load(open('/src/ml/pyproject.toml', 'rb')); print(chr(10).join(d['project'].get('dependencies', [])))" > /tmp/ml_deps.txt \
+    && pip install --retries 10 --timeout 60 -r /tmp/ml_deps.txt -r /tmp/requirements.txt
+COPY ml /src/ml
+RUN pip install --no-deps /src/ml
 
 COPY backend/app /app/app
 
