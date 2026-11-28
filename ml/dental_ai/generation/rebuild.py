@@ -61,6 +61,133 @@ def _normals_smooth(mesh: trimesh.Trimesh, iters: int = 10) -> np.ndarray:
     return n / np.maximum(np.linalg.norm(n, axis=1, keepdims=True), 1e-12)
 
 
+def winding_number(points: np.ndarray, tris: np.ndarray, chunk: int = 512, device: str = "cuda") -> np.ndarray:
+    """广义绕数（立体角之和 / 4π，Van Oosterom 公式），GPU 上暴力算。封闭网格内部 ≈ ±1，外部 ≈ 0；网格有小洞、小褶也稳。"""
+    import torch
+
+    T = torch.as_tensor(np.asarray(tris), dtype=torch.float32, device=device)  # (M,3,3)
+    P = torch.as_tensor(np.asarray(points), dtype=torch.float32, device=device)
+    out = torch.empty(len(P), device=device)
+    for s in range(0, len(P), chunk):
+        p = P[s:s + chunk, None, None, :]
+        a, b, c = T[None, :, 0] - p[:, :, 0], T[None, :, 1] - p[:, :, 0], T[None, :, 2] - p[:, :, 0]
+        la, lb, lc = a.norm(dim=-1), b.norm(dim=-1), c.norm(dim=-1)
+        det = (a * torch.cross(b, c, dim=-1)).sum(-1)
+        den = la * lb * lc + (a * b).sum(-1) * lc + (b * c).sum(-1) * la + (c * a).sum(-1) * lb
+        out[s:s + chunk] = 2 * torch.atan2(det, den).sum(1) / (4 * np.pi)
+    return out.cpu().numpy()
+
+
+def make_thickness(inner: trimesh.Trimesh, edge_margin: float = 0.3):
+    """可靠的厚度：大小 = 到组织面的距离，正负 = 点在不在预备体里（组织面 + 颈缘处补一个盖子围成封闭体，用广义绕数判断）。
+    原来按“最近三角形的法向”定正负，在预备体尖角 / 组织面自己的褶处会错（0.07 mm 内厚度从 1.14 跳到 0.24）。
+    返回 fn(points) → (厚度, 推的方向：从组织面最近点指向点、在里面时反过来)。最近点落在组织面开放边缘 edge_margin 内的点记 +inf（同原来）。"""
+    from ..margin.cervical import boundary_loops
+    from ..meshdist import closest_point
+
+    loops = boundary_loops(inner)
+    v = np.asarray(inner.vertices, float)
+    f = np.asarray(inner.faces)
+    if loops:
+        L = np.asarray(loops[0])
+        c = len(v)
+        # 盖子的走向要和组织面一致（不一致时绕数整体算错）：组织面里走过 L[0] → L[1] 的那个面，盖子就得走 L[1] → L[0]
+        a, b = int(L[0]), int(L[1])
+        fwd = ((f == a) & (np.roll(f, -1, axis=1) == b)).any()
+        cap = np.stack([np.roll(L, -1), L, np.full(len(L), c)], 1) if fwd else np.stack([L, np.roll(L, -1), np.full(len(L), c)], 1)
+        tris = np.vstack([v[f], np.concatenate([v, v[L].mean(0)[None]])[cap]])
+        edge_tree = cKDTree(v[L])
+    else:
+        tris, edge_tree = v[f], None
+    fnrm = np.asarray(inner.face_normals)
+    # 绕数用粗化的封闭体算（顶点按 cell mm 的格子合并，三角形少十几倍）：离表面 near mm 以外粗化误差不影响里外判断；
+    # 离表面 near 以内的点用最近三角形的法向定正负（这么近时法向判断可靠，粗化反而不准）
+    cell = 0.25
+    tv = tris.reshape(-1, 3)
+    key = np.floor(tv / cell).astype(np.int64)
+    _, inv = np.unique(key, axis=0, return_inverse=True)
+    inv = inv.reshape(-1)
+    cent = np.zeros((inv.max() + 1, 3))
+    np.add.at(cent, inv, tv)
+    cent /= np.bincount(inv)[:, None]
+    tf = inv.reshape(-1, 3)
+    keep = (tf[:, 0] != tf[:, 1]) & (tf[:, 1] != tf[:, 2]) & (tf[:, 0] != tf[:, 2])
+    coarse = cent[tf[keep]]
+    near = 0.2
+
+    def fn(points):
+        points = np.asarray(points, float)
+        t = np.full(len(points), np.inf)
+        nrm = np.zeros((len(points), 3))
+        nrm[:, 2] = 1.0
+        if not len(points):
+            return t, nrm
+        cp, d, tri = closest_point(inner, points)
+        inside = np.einsum("ij,ij->i", points - cp, fnrm[tri]) < 0
+        far_ = d >= near
+        if far_.any():
+            inside[far_] = np.abs(winding_number(points[far_], coarse)) > 0.5
+        t = np.where(inside, -d, d)
+        dirn = points - cp
+        ln = np.linalg.norm(dirn, axis=1, keepdims=True)
+        dirn = np.where(ln > 1e-6, dirn / np.maximum(ln, 1e-9), fnrm[tri])
+        dirn = np.where(inside[:, None], -dirn, dirn)
+        nrm = dirn
+        if edge_tree is not None:
+            t[edge_tree.query(cp)[0] < edge_margin] = np.inf
+        return t, nrm
+
+    return fn
+
+
+def clean_manifold(m: trimesh.Trimesh) -> trimesh.Trimesh:
+    """去掉非流形边（3 个以上面共用）上的面，只留最大的连通块。泊松场里偶尔有小空腔，surface nets 提出来是挂在主体上的小气泡
+    （16 号示例：96 面和 12 面的两个封闭小块，各靠一条非流形边连着，整颗牙冠就不封闭了）。"""
+    from trimesh.grouping import group_rows
+
+    es = m.edges_sorted
+    multi = group_rows(es, require_count=None)
+    bad = np.zeros(len(m.faces), bool)
+    for g in multi:
+        if len(g) > 2:
+            bad[np.asarray(g) // 3] = True
+    if bad.any():
+        m = trimesh.Trimesh(m.vertices, np.asarray(m.faces)[~bad], process=False)
+        m.remove_unreferenced_vertices()
+    parts = m.split(only_watertight=False)
+    if len(parts) > 1:
+        m = max(parts, key=lambda x: len(x.faces))
+    return m
+
+
+def _local_taubin_folds(mesh: trimesh.Trimesh, movable: np.ndarray, rounds: int = 8, ring: int = 3, iters: int = 6) -> None:
+    """翻边处周围几圈的可动顶点做 Taubin（λ 0.5 / μ −0.53，不缩体积），原地修改。"""
+    v = np.asarray(mesh.vertices, float).copy()
+    f = np.asarray(mesh.faces)
+    e, nv, deg = _adj(mesh)
+    deg = deg[:, None]
+    for _ in range(rounds):
+        m = trimesh.Trimesh(v, f, process=False)
+        fe = fold_edges(m)
+        if not len(fe):
+            break
+        act = np.zeros(nv, bool)
+        act[f[m.face_adjacency[fe].ravel()].ravel()] = True
+        for _ in range(ring):
+            a2 = act.copy()
+            a2[e[act[e[:, 0]], 1]] = True
+            a2[e[act[e[:, 1]], 0]] = True
+            act = a2
+        w = (act & movable)[:, None].astype(float)
+        for _ in range(iters):
+            for s in (0.5, -0.53):
+                acc = np.empty_like(v)
+                for k in range(3):
+                    acc[:, k] = np.bincount(e[:, 0], v[e[:, 1], k], nv) + np.bincount(e[:, 1], v[e[:, 0], k], nv)
+                v = v + s * (acc / deg - v) * w
+    mesh.vertices = v
+
+
 def fold_edges(mesh: trimesh.Trimesh) -> np.ndarray:
     """相邻面法向点积 < 0（夹角 > 90°）的边（face_adjacency 下标）。"""
     fn = mesh.face_normals
@@ -89,27 +216,38 @@ def _thicken(mesh: trimesh.Trimesh, thickness_fn, crown_thickness: float, movabl
     for r in range(rounds):
         v = np.asarray(mesh.vertices, float)
         t = np.full(len(v), np.inf)
-        t[movable] = thickness_fn(v[movable])[0]
+        dirs = np.zeros((len(v), 3))
+        t[movable], dirs[movable] = thickness_fn(v[movable])
         fin = np.isfinite(t)
         tmin = float(t[fin].min()) if fin.any() else np.inf
         deficit = np.where(fin, np.clip(crown_thickness + 0.02 - t, 0.0, None), 0.0)
-        if deficit.max() <= 0.02:
+        if deficit.max() <= 0.03:
             break
+        # 方向：从组织面最近点指向顶点（厚度增加最快的方向），在网格上平滑；量：2 圈内取最大再平滑，不小于自己缺的
         amt = np.maximum(_smooth(mesh, _ring_max(mesh, deficit, 2), 6, fixed=~movable), deficit)
-        mesh.vertices = v + _normals_smooth(mesh, 3) * amt[:, None]
+        d = _smooth(mesh, dirs * deficit[:, None], 8, fixed=~movable)
+        dn = np.linalg.norm(d, axis=1, keepdims=True)
+        d = np.where(dn > 1e-9, d / np.maximum(dn, 1e-9), 0.0)
+        mesh.vertices = v + d * amt[:, None]
         if log:
             log(f"          补厚第 {r + 1} 轮：最薄 {tmin:.3f}，偏薄 {int((deficit > 0.02).sum())}，翻边 {len(fold_edges(mesh))}")
     return tmin
 
 
 def rebuild_outer(outer: trimesh.Trimesh, inner: trimesh.Trimesh, thickness_fn, crown_thickness: float, margin: np.ndarray,
-                  movable_from: float, n_points: int = 200_000, res: int = 192, sigma: float = 1.0, band: float = 0.6, log=None):
+                  movable_from: float, n_points: int = 80_000, res: int = 192, sigma: float = 1.0, band: float | None = None, log=None):
     """返回 (新外表面, 信息)；失败返回 (None, 信息)。
 
     thickness_fn(points) → (厚度, 组织面法向)；movable_from：离颈缘线这么远以内不补厚（和补厚的可动区一致）。"""
+    import os
+
     from .poisson import poisson_mesh
     from .voxel_crown import _boundary_loops, stitch_poisson
 
+    import time
+
+    # 颈缘保留原网格的带宽（mm）；0.3 时 16 号缝合失败、46 翻边更多
+    band = float(os.environ.get("REBUILD_BAND", "0.6")) if band is None else band
     info: dict = {}
     sn = _normals_smooth(outer, 10)
     pts, fi = trimesh.sample.sample_surface(outer, n_points, seed=0)
@@ -120,29 +258,67 @@ def rebuild_outer(outer: trimesh.Trimesh, inner: trimesh.Trimesh, thickness_fn, 
     info["dropped_points"] = int((~good).sum())
     pts = np.vstack([pts, outer.vertices])
     nrm = np.vstack([nrm, sn])
-    mov = cKDTree(margin).query(pts)[0] > movable_from
-    # 点上补厚：推完以后在预备体尖角处最近的面会换一个，可能还薄——反复推到全部够厚
+    # 点上补厚。厚度要求在可动区分界线前后平滑过渡（分界线外 0.5 mm 从 0 升起，里面 0.3 mm 到满）：
+    # 突变时泊松把分界线外面本来就薄的颈部带过来，分界线上一圈偏薄（45 号示例 0.1 mm）
+    dm = cKDTree(margin).query(pts)[0]
+    x = np.clip((dm - (movable_from - 0.5)) / 0.8, 0.0, 1.0)
+    target = crown_thickness * x * x * (3 - 2 * x) + 0.03 * (x > 0)
+    idx = np.flatnonzero(x > 0)
+    t0 = time.time()
     q = pts.copy()
     pushed = np.zeros(len(q), bool)
-    for _ in range(8):
-        t, tn = thickness_fn(q[mov])
-        need = np.where(np.isfinite(t), np.clip(crown_thickness + 0.03 - t, 0.0, None), 0.0)
-        if need.max() <= 1e-3:
+    t, tn = thickness_fn(q[idx])
+    sel = np.isfinite(t) & (t < target[idx] + 0.3)  # 只有这些点可能需要推；后面几轮只复查它们（绕数要算到每个三角形，点少才快）
+    idx, t, tn = idx[sel], t[sel], tn[sel]
+    need = np.zeros(0)
+    for it in range(8):
+        if it:
+            t, tn = thickness_fn(q[idx])
+        need = np.where(np.isfinite(t), np.clip(target[idx] - t, 0.0, None), 0.0)
+        if not len(need) or need.max() <= 1e-3:
             break
-        q[mov] += tn * need[:, None]
-        pushed[np.flatnonzero(mov)[need > 0]] = True
+        q[idx] += tn * need[:, None]
+        pushed[idx[need > 0]] = True
     info["pushed_points"] = int(pushed.sum())
     if log:
-        log(f"        点上补厚：推了 {int(pushed.sum())} 个点，剩下最缺 {need.max():.3f} mm")
+        log(f"        点上补厚：推了 {int(pushed.sum())} 个点，剩下最缺 {(need.max() if len(need) else 0):.3f} mm")
+    info["t_point_push"] = round(time.time() - t0, 2)
+    t0 = time.time()
     pm = poisson_mesh(q, nrm, res, sigma, 0.3)
-    pm = _fit_to_points(pm, q, nrm)
+    pm = clean_manifold(_fit_to_points(clean_manifold(pm), q, nrm))
+    info["t_poisson_fit"] = round(time.time() - t0, 2)
     if log:
         d = cKDTree(q).query(np.asarray(pm.vertices))[0]
         log(f"        重建面离目标点：中位 {np.median(d):.3f}，95% {np.percentile(d, 95):.3f} mm；翻边 {len(fold_edges(pm))}")
+    t0 = time.time()
     st = stitch_poisson(outer, pm, band=band, gap=0.15)
+    info["t_stitch"] = round(time.time() - t0, 2)
     if st is None or not st.is_winding_consistent or len(_boundary_loops(st)) != 1:
         info["fail"] = "stitch"
         return None, info
+    from trimesh.grouping import group_rows
+
+    if any(len(g) > 2 for g in group_rows(st.edges_sorted, require_count=None)):  # 缝出非流形边：整颗牙冠不封闭，宁可不用
+        info["fail"] = "non-manifold"
+        return None, info
+    parts = st.split(only_watertight=False)
+    if len(parts) > 1:  # 脱开的小气泡（16 号示例 58 面、12 面的封闭小块）不要
+        info["dropped_pieces"] = len(parts) - 1
+        st = max(parts, key=lambda p: len(p.faces))
+        if len(_boundary_loops(st)) != 1:
+            info["fail"] = "pieces"
+            return None, info
+    # 保留下来的颈缘带是原网格，带着原来的翻边（16 号体素路示例颈缘 1 mm 内约 280 处）：翻边处局部 Taubin，颈缘线一圈不动
+    rim = _boundary_loops(st)[0]
+    d_rim = cKDTree(st.vertices[rim]).query(st.vertices)[0]
+    band_tidy = int(os.environ.get("REBUILD_BAND_TIDY", "8"))
+    if band_tidy:
+        n0 = len(fold_edges(st))
+        t0 = time.time()
+        _local_taubin_folds(st, d_rim > 0.04, rounds=band_tidy)
+        info["t_band_tidy"] = round(time.time() - t0, 2)
+        if log:
+            log(f"        颈缘带去翻边：{n0} → {len(fold_edges(st))}")
     movable = cKDTree(margin).query(st.vertices)[0] > movable_from
     if log:
         pv = np.asarray(pm.vertices)
@@ -154,7 +330,7 @@ def rebuild_outer(outer: trimesh.Trimesh, inner: trimesh.Trimesh, thickness_fn, 
             dq, jq = cKDTree(q).query(th)
             tq = thickness_fn(q[jq])[0]
             log(f"          这些点最近的目标点：距离 {np.round(np.percentile(dq, [5, 50, 95]), 3)}，目标点厚度 {np.round(np.percentile(tq, [5, 50, 95]), 2)}，"
-                f"目标点在可动区 {mov[jq].mean():.0%}，目标点被推过 {pushed[jq].mean():.0%}；它们自己的厚度 {np.round(np.percentile(thickness_fn(th)[0], [5, 50, 95]), 2)}")
+                f"目标点在可动区 {(x[jq] > 0).mean():.0%}，目标点被推过 {pushed[jq].mean():.0%}；它们自己的厚度 {np.round(np.percentile(thickness_fn(th)[0], [5, 50, 95]), 2)}")
         sv = np.asarray(st.vertices)
         ts = np.full(len(sv), np.inf)
         ts[movable] = thickness_fn(sv[movable])[0]
@@ -164,7 +340,9 @@ def rebuild_outer(outer: trimesh.Trimesh, inner: trimesh.Trimesh, thickness_fn, 
             dold = cKDTree(np.asarray(outer.vertices)).query(sv[thin])[0]
             log(f"        缝合后偏薄 {len(thin)}：离重建面 {np.round(np.percentile(dpm, [5, 50, 95]), 3)}，离原网格 {np.round(np.percentile(dold, [5, 50, 95]), 3)}，"
                 f"离颈缘 {np.round(np.percentile(cKDTree(margin).query(sv[thin])[0], [5, 50, 95]), 2)}，厚度 {np.round(np.percentile(ts[thin], [5, 50, 95]), 2)}")
+    t0 = time.time()
     info["min_thickness"] = round(_thicken(st, thickness_fn, crown_thickness, movable, log=log), 3)
+    info["t_thicken"] = round(time.time() - t0, 2)
     info["folds"] = int(len(fold_edges(st)))
     return st, info
 

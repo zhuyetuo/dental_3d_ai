@@ -652,11 +652,10 @@ def generate_prep_crown(
     # 泊松重建、颈缘带缝回，输出的外表面天然没有翻折。还没调好（厚度量法在预备体尖角处不可靠，见 docs/HANDOFF.md），默认关，PREP_REBUILD=1 打开
     rebuild_info: dict = {}
     if os.environ.get("PREP_REBUILD", "0") == "1":
-        from .rebuild import rebuild_outer
+        from .rebuild import make_thickness, rebuild_outer
 
-        def thick(p):
-            return _signed_thickness(p, inner, return_normals=True)
-
+        # 厚度用广义绕数定正负（原来的按最近三角形法向定，在预备体尖角处会错）
+        thick = make_thickness(inner)
         new_outer, rebuild_info = rebuild_outer(outer, inner, thick, prefs.crown_thickness, margin, gap_taper + 0.5,
                                                 log=(lambda s: print(s, flush=True)) if dbg else None)
         if new_outer is not None:
@@ -667,7 +666,9 @@ def generate_prep_crown(
             nfold("重建后")
         else:
             warnings.append(f"{fdi} 出口重建失败（{rebuild_info.get('fail')}），用原网格")
-    after = _signed_thickness(outer.vertices[far], inner) if far.any() else np.array([np.inf])
+        after = thick(outer.vertices[far])[0] if far.any() else np.array([np.inf])
+    else:
+        after = _signed_thickness(outer.vertices[far], inner) if far.any() else np.array([np.inf])
     if np.isfinite(after).any() and float(np.min(after)) < prefs.crown_thickness - 0.05:
         warnings.append(f"{fdi} 咬合空间不够：最薄处 {float(np.min(after)):.2f} mm，低于设定的 {prefs.crown_thickness:.2f} mm（预备体咬合面要多磨一些）")
     warnings += contact_warnings

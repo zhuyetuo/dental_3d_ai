@@ -126,6 +126,9 @@ def _one(args) -> list[dict]:
                              "gap_median": float(np.median(sd)) if len(sd) else None, "gap_p95": float(np.percentile(sd, 95)) if len(sd) else None,
                              "into_prep_rate": float((sd < -0.02).mean()) if len(sd) else None,
                              "source": done[fdi].get("source"), "min_thickness": done[fdi].get("min_thickness_mm")}
+                    pr = done[fdi].get("printable") or {}  # 出口可打印检查（prep_crown 里算的）
+                    extra.update({"printable": pr.get("printable"), "outer_folds_off": pr.get("outer_folds_off_margin"),
+                                  "outer_folds": pr.get("outer_folds"), "components": pr.get("components")})
                     extra.update(_offsets(real_top, crown, up, hm))
                     rows.append({**base, "kind": mode, **extra, **score_crown(crown, up, mesial, distal, ant, reference=real_top)})
             except Exception as exc:  # noqa: BLE001

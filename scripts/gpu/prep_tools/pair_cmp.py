@@ -40,6 +40,13 @@ for grp, sel in (("全部", lambda k: True), ("磨牙", lambda k: int(k[1]) % 10
         print(f"   {k:22s} 旧 {np.median(va[ok]):+.3f}  新 {np.median(vb[ok]):+.3f}  逐颗差中位 {np.median(d):+.3f}  变好/变差(|差|>0.02) "
               f"{int((np.abs(vb[ok]) < np.abs(va[ok]) - 0.02).sum()) if 'gap' in k or 'off_' in k else int((d < -0.02).sum())}/"
               f"{int((np.abs(vb[ok]) > np.abs(va[ok]) + 0.02).sum()) if 'gap' in k or 'off_' in k else int((d > 0.02).sum())}")
+    for n, rr in (("旧", a), ("新", b)):
+        pr = [rr[x].get("printable") for x in ks]
+        fo = np.array([f(rr[x], "outer_folds_off") for x in ks])
+        co = np.array([f(rr[x], "components") for x in ks])
+        if any(p not in (None, "") for p in pr):
+            print(f"   可打印 {n}: 通过 {np.mean([p == 'True' for p in pr]):.0%}  外表面翻边(颈缘0.3mm外) 中位 {np.nanmedian(fo):.0f} 均值 {np.nanmean(fo):.1f} 最多 {np.nanmax(fo):.0f}  "
+                  f"零翻边 {np.mean(fo == 0):.0%}  多碎块 {np.mean(co > 1):.0%}")
     for side in ("mesial_gap", "distal_gap"):
         for n, rr in (("旧", a), ("新", b)):
             v = np.array([f(rr[x], side) for x in ks])
