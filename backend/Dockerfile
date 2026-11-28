@@ -5,14 +5,16 @@ ARG REGISTRY=docker.io
 ARG BASE_IMAGE=${REGISTRY}/library/python:3.12-slim
 FROM ${BASE_IMAGE}
 
-# pip 源：容器里默认直连 pypi.org，国内很慢（部署时依赖层常卡 40 分钟）；国外机器构建时 --build-arg PIP_INDEX_URL=https://pypi.org/simple
-ARG PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/
-ENV PIP_NO_CACHE_DIR=1 PYTHONUNBUFFERED=1 PIP_INDEX_URL=${PIP_INDEX_URL}
+ENV PIP_NO_CACHE_DIR=1 PYTHONUNBUFFERED=1
 WORKDIR /app
 
 # CPU 版 PyTorch：深度分割模型（DEEP_MODEL）和生成模型（GEN_MODEL、RADIAL_MODEL）在 worker 里推理用。
 # 放在复制代码之前：改代码不用重新下载 200 MB 的 torch
 RUN pip install --retries 10 --timeout 60 torch --index-url https://download.pytorch.org/whl/cpu
+# pip 源：容器里默认直连 pypi.org，国内很慢（部署时依赖层常卡 40 分钟）；国外机器构建时 --build-arg PIP_INDEX_URL=https://pypi.org/simple
+# 放在 torch 那层之后，不让已经缓存的 torch 层失效
+ARG PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/
+ENV PIP_INDEX_URL=${PIP_INDEX_URL}
 # 先只装依赖（读 ml/pyproject.toml 的 dependencies），再复制代码：改代码不用重新下载依赖
 # （原来改一行代码这一层也要重装，镜像站慢的时候一次部署卡 40 分钟）
 COPY ml/pyproject.toml /src/ml/pyproject.toml
