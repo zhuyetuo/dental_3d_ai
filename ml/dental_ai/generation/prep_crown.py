@@ -648,6 +648,25 @@ def generate_prep_crown(
         nfold("咬合2")
         occlusion["occlusal_clearance_mm"] = again.get("occlusal_clearance_mm")
         occlusion["occlusal_reduction_mm"] = round(occlusion.get("occlusal_reduction_mm", 0.0) + again.get("occlusal_reduction_mm", 0.0), 3)
+    # 出口统一重建（见 rebuild.py）：前面每一步都在就地拉网格，难免折出翻边 / 薄翼；这里从最终外表面采点、在点上保证最小厚度、
+    # 泊松重建、颈缘带缝回，输出的外表面天然没有翻折。还没调好（厚度量法在预备体尖角处不可靠，见 docs/HANDOFF.md），默认关，PREP_REBUILD=1 打开
+    rebuild_info: dict = {}
+    if os.environ.get("PREP_REBUILD", "0") == "1":
+        from .rebuild import rebuild_outer
+
+        def thick(p):
+            return _signed_thickness(p, inner, return_normals=True)
+
+        new_outer, rebuild_info = rebuild_outer(outer, inner, thick, prefs.crown_thickness, margin, gap_taper + 0.5,
+                                                log=(lambda s: print(s, flush=True)) if dbg else None)
+        if new_outer is not None:
+            outer = new_outer
+            outer_loop = boundary_loops(outer)[0]
+            dmarg = _distance_to_loop(outer.vertices, margin)
+            far = dmarg > gap_taper + 0.5
+            nfold("重建后")
+        else:
+            warnings.append(f"{fdi} 出口重建失败（{rebuild_info.get('fail')}），用原网格")
     after = _signed_thickness(outer.vertices[far], inner) if far.any() else np.array([np.inf])
     if np.isfinite(after).any() and float(np.min(after)) < prefs.crown_thickness - 0.05:
         warnings.append(f"{fdi} 咬合空间不够：最薄处 {float(np.min(after)):.2f} mm，低于设定的 {prefs.crown_thickness:.2f} mm（预备体咬合面要多磨一些）")
@@ -672,6 +691,13 @@ def generate_prep_crown(
         warnings.append(f"{fdi} 牙冠网格不封闭，请检查颈缘线")
     if blockout > 0.2:
         warnings.append(f"{fdi} 预备体有倒凹，组织面最多填补了 {blockout:.2f} mm")
+    # 出口检查：能不能直接打印（封闭、朝向、翻边、碎块、最薄）
+    from .rebuild import printable_report
+
+    printable, bad = printable_report(crown, outer, crown_margin, float(np.min(after)) if np.isfinite(after).any() else np.inf,
+                                      prefs.crown_thickness)
+    if bad:
+        warnings.append(f"{fdi} 可打印检查未通过：" + "、".join(bad))
 
     info = {
         "type": "prep_crown",
@@ -684,6 +710,8 @@ def generate_prep_crown(
         "volume_mm3": round(float(crown.volume), 2),
         "margin_points": int(len(crown_margin)),
         "contacts_mm": {str(k): v for k, v in contacts.items()},
+        "printable": printable,
+        "rebuild": rebuild_info,
         **occlusion,
     }
     return PrepCrown(fdi=fdi, mesh=crown, info=info, warnings=warnings, die=die)

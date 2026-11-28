@@ -56,5 +56,6 @@ for g in rep.get("generated", []):
     m = trimesh.load(out / g["file"], process=False)
     m.merge_vertices()
     stats(m, f"最终实体 {g['fdi']}")
+    print("   可打印", g.get("printable"), "重建", g.get("rebuild"))
     print("   邻接", g.get("contacts_mm"), "最薄", g.get("min_thickness_mm"), "补厚前最薄", g.get("min_thickness_before_mm"), "咬合磨掉", g.get("occlusal_reduction_mm"), "抬高", g.get("occlusal_lift_mm"), "警告", rep.get("warnings"))
 print("TRACE_DONE")
