@@ -347,6 +347,211 @@ def rebuild_outer(outer: trimesh.Trimesh, inner: trimesh.Trimesh, thickness_fn, 
     return st, info
 
 
+def _cut_and_snap(pm: trimesh.Trimesh, rim: np.ndarray, polar, blend: float = 0.4):
+    """整面重建的颈缘：泊松面按每个方位角上颈缘线的高度切掉下面的部分，切口一圈顶点吸到颈缘线（同方位角处），
+    吸的位移在网格上平滑过渡（blend mm 内）。polar(points) → (θ, r, h)。返回开口只有一圈的网格，失败返回 None。"""
+    from .voxel_crown import _boundary_loops
+
+    th_r, _, h_r = polar(rim)
+    o = np.argsort(th_r)
+    tt = np.concatenate([th_r[o] - 2 * np.pi, th_r[o], th_r[o] + 2 * np.pi])
+
+    def at(vals, th):
+        return np.interp(th, tt, np.tile(vals[o], 3))
+
+    v = np.asarray(pm.vertices, float)
+    th, _, h = polar(v)
+    above = h > at(h_r, th)
+    f = np.asarray(pm.faces)
+    keep = above[f].all(1)
+    m = trimesh.Trimesh(v, f[keep], process=False)
+    m.remove_unreferenced_vertices()
+    parts = m.split(only_watertight=False)
+    if not len(parts):
+        return None
+    m = max(parts, key=lambda p: len(p.faces))
+    loops = _boundary_loops(m)
+    if not loops:
+        return None
+    # 里面的小洞（切到泊松面上的小凹处）补上：扇形
+    if len(loops) > 1:
+        vv, ff = [np.asarray(m.vertices, float)], [np.asarray(m.faces)]
+        nxt = len(vv[0])
+        for L in loops[1:]:
+            vv.append(vv[0][L].mean(0)[None])
+            ff.append(np.array([[L[(i + 1) % len(L)], L[i], nxt] for i in range(len(L))]))
+            nxt += 1
+        m = trimesh.Trimesh(np.vstack(vv), np.vstack(ff), process=False)
+        loops = _boundary_loops(m)
+    b = loops[0]
+    v = np.asarray(m.vertices, float)
+    thb, _, _ = polar(v[b])
+    target = np.stack([at(rim[:, k], thb) for k in range(3)], 1)
+    disp = np.zeros_like(v)
+    disp[b] = target - v[b]
+    fixed = np.zeros(len(v), bool)
+    fixed[b] = True
+    d_b = cKDTree(v[b]).query(v)[0]
+    far_ = d_b > blend
+    fixed |= far_
+    disp = _smooth(m, disp, 30, fixed=fixed)
+    m.vertices = v + disp
+    return m
+
+
+def _cut_and_zip(pm: trimesh.Trimesh, rim: np.ndarray, polar, gap: float = 0.15):
+    """整面重建的颈缘（拉链版）：泊松面在颈缘线上方 gap mm 处切开，切口和原颈缘线（rim，按顺序的一圈点）之间拉链式铺三角带。
+    颈缘线原样保留；切口锯齿在 gap 这一条窄带里被三角带吸收，不用把锯齿硬吸到颈缘线上（那样会挤皱）。"""
+    from .voxel_crown import _boundary_loops, _zipper
+
+    th_r, _, h_r = polar(rim)
+    o = np.argsort(th_r)
+    tt = np.concatenate([th_r[o] - 2 * np.pi, th_r[o], th_r[o] + 2 * np.pi])
+    v = np.asarray(pm.vertices, float)
+    th, _, h = polar(v)
+    above = h > np.interp(th, tt, np.tile(h_r[o], 3)) + gap
+    f = np.asarray(pm.faces)
+    m = trimesh.Trimesh(v, f[above[f].all(1)], process=False)
+    m.remove_unreferenced_vertices()
+    parts = m.split(only_watertight=False)
+    if not len(parts):
+        return None
+    m = max(parts, key=lambda p: len(p.faces))
+    loops = _boundary_loops(m)
+    if not loops:
+        return None
+    if len(loops) > 1:  # 切口以外的小洞补上
+        vv, ff = [np.asarray(m.vertices, float)], [np.asarray(m.faces)]
+        nxt = len(vv[0])
+        for L in loops[1:]:
+            vv.append(vv[0][L].mean(0)[None])
+            ff.append(np.array([[L[(i + 1) % len(L)], L[i], nxt] for i in range(len(L))]))
+            nxt += 1
+        m = trimesh.Trimesh(np.vstack(vv), np.vstack(ff), process=False)
+        loops = _boundary_loops(m)
+    b = np.asarray(loops[0])
+    mv = np.asarray(m.vertices, float)
+    # 两圈同一旋转方向（按方位角）
+    thb = polar(mv[b])[0]
+    if np.median(np.diff(np.unwrap(thb))) < 0:
+        b = b[::-1]
+    R = np.arange(len(rim))
+    if np.median(np.diff(np.unwrap(th_r))) < 0:
+        R = R[::-1]
+    nm = len(mv)
+    V = np.vstack([mv, rim])
+    Z = _zipper(b, R + nm, V)
+    # 三角带朝向跟着重建面
+    zc = V[Z].mean(1)
+    zn = np.cross(V[Z[:, 1]] - V[Z[:, 0]], V[Z[:, 2]] - V[Z[:, 0]])
+    near = cKDTree(m.triangles_center).query(zc)[1]
+    if (zn * m.face_normals[near]).sum() < 0:
+        Z = Z[:, [0, 2, 1]]
+    out = trimesh.Trimesh(V, np.vstack([np.asarray(m.faces), Z]), process=False)
+    if not out.is_winding_consistent:  # 重建面自己的朝向和拉链带对不上：把重建面翻过来再拉
+        Z2 = Z[:, [0, 2, 1]]
+        out = trimesh.Trimesh(V, np.vstack([np.asarray(m.faces), Z2]), process=False)
+    return out
+
+
+def rebuild_full(outer: trimesh.Trimesh, outer_loop: np.ndarray, polar, up: np.ndarray, thickness_fn, crown_thickness: float,
+                 margin: np.ndarray, movable_from: float, n_points: int = 80_000, res: int = 192, sigma: float = 1.0, log=None):
+    """方案 A：整个外表面（含颈缘带）都从泊松重建，颈缘线靠切 + 吸保证，不缝合、不保留原网格。返回 (新外表面, 信息)。"""
+    import time
+
+    from .poisson import poisson_mesh
+    from .voxel_crown import _boundary_loops
+
+    info: dict = {"mode": "full"}
+    t0 = time.time()
+    sn = _normals_smooth(outer, 10)
+    pts, fi = trimesh.sample.sample_surface(outer, n_points, seed=0)
+    fn = np.asarray(outer.face_normals)[fi]
+    ref = sn[np.asarray(outer.faces)[fi]].mean(1)
+    good = (fn * ref).sum(1) > 0.2
+    pts, nrm = np.asarray(pts, float)[good], fn[good]
+    pts = np.vstack([pts, outer.vertices])
+    nrm = np.vstack([nrm, sn])
+    info["dropped_points"] = int((~good).sum())
+    # 颈缘线往下延伸几圈假点（沿 −up，法向用颈缘处外表面的），让泊松面越过颈缘线、切口落在完整的面上（不然泊松在开口处往里卷）
+    rim = np.asarray(outer.vertices[outer_loop], float)
+    ext = [rim - up[None] * s for s in (0.1, 0.2, 0.35, 0.5)]
+    ext_n = np.tile(sn[outer_loop], (len(ext), 1))
+    pts = np.vstack([pts] + ext)
+    nrm = np.vstack([nrm, ext_n])
+    dm = cKDTree(margin).query(pts)[0]
+    x = np.clip((dm - (movable_from - 0.5)) / 0.8, 0.0, 1.0)
+    target = crown_thickness * x * x * (3 - 2 * x) + 0.03 * (x > 0)
+    idx = np.flatnonzero(x > 0)
+    q = pts.copy()
+    t, tn = thickness_fn(q[idx])
+    sel = np.isfinite(t) & (t < target[idx] + 0.3)
+    idx, t, tn = idx[sel], t[sel], tn[sel]
+    for it in range(8):
+        if it:
+            t, tn = thickness_fn(q[idx])
+        need = np.where(np.isfinite(t), np.clip(target[idx] - t, 0.0, None), 0.0)
+        if not len(need) or need.max() <= 1e-3:
+            break
+        q[idx] += tn * need[:, None]
+    info["t_point_push"] = round(time.time() - t0, 2)
+    t0 = time.time()
+    pm = poisson_mesh(q, nrm, res, sigma, 0.5)
+    import os
+
+    # 贴回时偏移量在网格上平滑的次数：小了会把原网格上的褶（颈缘带）也贴回来
+    pm = clean_manifold(_fit_to_points(clean_manifold(pm), q, nrm, smooth=int(os.environ.get("REBUILD_FIT_SMOOTH", "6"))))
+    info["t_poisson_fit"] = round(time.time() - t0, 2)
+    if log:
+        log(f"        泊松 + 贴回后翻边 {len(fold_edges(pm))}")
+    t0 = time.time()
+    from trimesh.grouping import group_rows
+
+    def ok(s):
+        if s is None or len(_boundary_loops(s)) != 1:
+            return "cut"
+        if any(len(g) > 2 for g in group_rows(s.edges_sorted, require_count=None)):
+            return "non-manifold"
+        if not s.is_winding_consistent:
+            return "winding"
+        return None
+
+    # 颈缘先试拉链（不挤皱），不行再试切开后吸到颈缘线
+    st, why = None, None
+    for name, fn_ in (("zip", _cut_and_zip), ("snap", _cut_and_snap)):
+        try:
+            cand = fn_(pm, rim, polar)
+        except Exception as exc:  # noqa: BLE001
+            cand, why = None, f"{name}: {type(exc).__name__}"
+            continue
+        why = ok(cand)
+        if why is None:
+            st = cand
+            info["rim"] = name
+            break
+        why = f"{name}: {why}"
+    info["t_cut"] = round(time.time() - t0, 2)
+    if st is None:
+        info["fail"] = why
+        return None, info
+    if log:
+        log(f"        整面重建：切后面 {len(st.faces)}，翻边 {len(fold_edges(st))}，开口圈 {len(_boundary_loops(st)[0])} 点（原颈缘 {len(rim)}）")
+    b = _boundary_loops(st)[0]
+    d_rim = cKDTree(st.vertices[b]).query(st.vertices)[0]
+    _local_taubin_folds(st, d_rim > 0.04, rounds=8)
+    movable = cKDTree(margin).query(st.vertices)[0] > movable_from
+    t0 = time.time()
+    _thicken(st, thickness_fn, crown_thickness, movable, log=log)
+    # 补厚推出来的褶再局部平滑一次，平滑可能薄一点，再补一次（量小，不会再推出褶）
+    _local_taubin_folds(st, d_rim > 0.04, rounds=8)
+    info["min_thickness"] = round(_thicken(st, thickness_fn, crown_thickness, movable, rounds=3, log=log), 3)
+    info["t_thicken"] = round(time.time() - t0, 2)
+    info["folds"] = int(len(fold_edges(st)))
+    if log:
+        log(f"        整面重建完成：翻边 {info['folds']}，最薄 {info['min_thickness']}")
+    return st, info
+
+
 def printable_report(crown: trimesh.Trimesh, outer: trimesh.Trimesh, margin: np.ndarray, min_thickness: float,
                      crown_thickness: float) -> tuple[dict, list[str]]:
     """出口检查：能不能直接拿去打印。返回 (指标, 不合格项)。"""

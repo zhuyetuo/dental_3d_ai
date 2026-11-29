@@ -129,6 +129,9 @@ def _one(args) -> list[dict]:
                     pr = done[fdi].get("printable") or {}  # 出口可打印检查（prep_crown 里算的）
                     extra.update({"printable": pr.get("printable"), "outer_folds_off": pr.get("outer_folds_off_margin"),
                                   "outer_folds": pr.get("outer_folds"), "components": pr.get("components")})
+                    rb = done[fdi].get("rebuild") or {}  # 出口重建：用了哪种、失败原因
+                    extra.update({"rebuild_mode": rb.get("mode", "band" if rb else None), "rebuild_fail": rb.get("fail"),
+                                  "rebuild_full_fail": rb.get("full_fail")})
                     extra.update(_offsets(real_top, crown, up, hm))
                     rows.append({**base, "kind": mode, **extra, **score_crown(crown, up, mesial, distal, ant, reference=real_top)})
             except Exception as exc:  # noqa: BLE001

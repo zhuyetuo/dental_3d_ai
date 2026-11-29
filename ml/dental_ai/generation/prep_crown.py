@@ -651,13 +651,22 @@ def generate_prep_crown(
     # 出口统一重建（见 rebuild.py）：前面每一步都在就地拉网格，难免折出翻边 / 薄翼；这里从最终外表面采点、在点上保证最小厚度、
     # 泊松重建、颈缘带缝回，输出的外表面天然没有翻折。还没调好（厚度量法在预备体尖角处不可靠，见 docs/HANDOFF.md），默认关，PREP_REBUILD=1 打开
     rebuild_info: dict = {}
-    if os.environ.get("PREP_REBUILD", "0") == "1":
-        from .rebuild import make_thickness, rebuild_outer
+    rb_mode = os.environ.get("PREP_REBUILD", "0")
+    if rb_mode in ("1", "full"):
+        from .rebuild import make_thickness, rebuild_full, rebuild_outer
 
         # 厚度用广义绕数定正负（原来的按最近三角形法向定，在预备体尖角处会错）
         thick = make_thickness(inner)
-        new_outer, rebuild_info = rebuild_outer(outer, inner, thick, prefs.crown_thickness, margin, gap_taper + 0.5,
-                                                log=(lambda s: print(s, flush=True)) if dbg else None)
+        lg = (lambda s: print(s, flush=True)) if dbg else None
+        new_outer = None
+        if rb_mode == "full":  # 方案 A：整面重建，颈缘靠拉链 / 切 + 吸
+            new_outer, rebuild_info = rebuild_full(outer, outer_loop, frame.polar, np.asarray(frame.up, float), thick,
+                                                   prefs.crown_thickness, margin, gap_taper + 0.5, log=lg)
+        if new_outer is None:  # 方案 B（整面重建失败时的退路）：保留颈缘带、缝合
+            first_fail = rebuild_info.get("fail")
+            new_outer, rebuild_info = rebuild_outer(outer, inner, thick, prefs.crown_thickness, margin, gap_taper + 0.5, log=lg)
+            if first_fail:
+                rebuild_info["full_fail"] = first_fail
         if new_outer is not None:
             outer = new_outer
             outer_loop = boundary_loops(outer)[0]
