@@ -652,17 +652,24 @@ def generate_prep_crown(
     # 泊松重建、颈缘带缝回，输出的外表面天然没有翻折。还没调好（厚度量法在预备体尖角处不可靠，见 docs/HANDOFF.md），默认关，PREP_REBUILD=1 打开
     rebuild_info: dict = {}
     rb_mode = os.environ.get("PREP_REBUILD", "0")
-    if rb_mode in ("1", "full"):
+    if rb_mode in ("1", "full", "vol"):
         from .rebuild import make_thickness, rebuild_full, rebuild_outer
 
         # 厚度用广义绕数定正负（原来的按最近三角形法向定，在预备体尖角处会错）
         thick = make_thickness(inner)
         lg = (lambda s: print(s, flush=True)) if dbg else None
         new_outer = None
-        if rb_mode == "full":  # 方案 A：整面重建，颈缘靠拉链 / 切 + 吸
+        if rb_mode == "vol":  # 体积法：0.05 mm 体素三轴射线占据 + 按构造保厚度 + 流形等值面 + 精确颈缘连接
+            from .volumetric import rebuild_volume
+
+            new_outer, rebuild_info = rebuild_volume(
+                outer, outer_loop, inner, inner_loop, frame,
+                prefs.crown_thickness, margin, gap_taper + 0.5, margin_thickness=margin_thickness, log=lg,
+            )
+        elif rb_mode == "full":  # 方案 A：整面重建，颈缘靠拉链 / 切 + 吸
             new_outer, rebuild_info = rebuild_full(outer, outer_loop, frame.polar, np.asarray(frame.up, float), thick,
                                                    prefs.crown_thickness, margin, gap_taper + 0.5, log=lg)
-        if new_outer is None:  # 方案 B（整面重建失败时的退路）：保留颈缘带、缝合
+        if new_outer is None and rb_mode != "vol":  # 方案 B（整面重建失败时的退路）：保留颈缘带、缝合
             first_fail = rebuild_info.get("fail")
             new_outer, rebuild_info = rebuild_outer(outer, inner, thick, prefs.crown_thickness, margin, gap_taper + 0.5, log=lg)
             if first_fail:

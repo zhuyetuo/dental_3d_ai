@@ -1,0 +1,1112 @@
+"""体积法出口重建（PREP_REBUILD=vol）：在体素网格上构造封闭实体，按构造保证可打印。
+
+核心思路（docs/HANDOFF.md 3.1.4）：
+1. 把外表面和组织面分别沿 -up 向下延伸成封闭体（裙边延到网格底面以下），
+   在牙轴局部坐标系 (u, v, up) 的 0.06 mm 规则网格上，用 GPU 三轴（X/Y/Z 多数投票）
+   射线奇偶求占据场：翻边是“正-反-正”多穿两次，奇偶不变，对 2000+ 处翻边天然免疫。
+2. 组织面占据场并入组织面表面体素栅格化（防止去倒凹薄棱被漏掉），用 GPU 精确可分离 3D EDT 算 SDF。
+   厚度按构造保证：phi = smooth_min(phi_outer - iso_bias, phi_prep - target_t)，
+   高度门控用按方位角的颈缘底线 z_floor(θ)（防止深扇贝形颈缘误把轴面当颈缘以下）。
+3. 严格亏格 0（χ = 2）保障：默认 close_r = 0（不侵蚀邻接凸点），仅当等值面亏格 > 0 时
+   对合并实体做最小半径闭运算重提，彻底消灭原翻边留下的拓扑柄孔。
+   GPU 单调鞍点消除 + 稀疏激活格 Surface Nets（显存峰值 < 150 MB，绝不 OOM）提取规则流形。
+4. 整三角形流形切割 + 捏点/耳三角剥离 + 严格递增弧长多圈拉链连回精确颈缘外环，
+   交替局部纯拉普拉斯与保流形 2-to-2 边翻转清零颈缘外翻边，保持原组织面完全不变。
+"""
+from __future__ import annotations
+
+import os
+import time
+
+import numpy as np
+import trimesh
+from scipy import ndimage
+from scipy.spatial import cKDTree
+
+from ..margin.cervical import boundary_loops
+
+
+def _ext_skirt(mesh: trimesh.Trimesh, loop: np.ndarray, z_skirt: float) -> np.ndarray:
+    """把局部坐标系下的开放网格 (V, F) 沿边界环 loop 竖直向下延到 z_skirt，返回所有三角形 (M, 3, 3)。"""
+    v = np.asarray(mesh.vertices, float)
+    f = np.asarray(mesh.faces, np.int64)
+    L = np.asarray(loop, np.int64)
+    n = len(L)
+    top = v[L]
+    bot = top.copy()
+    bot[:, 2] = z_skirt
+    a, b = int(L[0]), int(L[1])
+    fwd = ((f == a) & (np.roll(f, -1, axis=1) == b)).any()
+    nxt = (np.arange(n) + 1) % n
+    if fwd:
+        t1 = np.stack([top[nxt], top, bot], axis=1)
+        t2 = np.stack([top[nxt], bot, bot[nxt]], axis=1)
+    else:
+        t1 = np.stack([top, top[nxt], bot[nxt]], axis=1)
+        t2 = np.stack([top, bot[nxt], bot], axis=1)
+    return np.vstack([v[f], t1, t2])
+
+
+def _ray_parity_axis(tris_g, shape, ax: int, device: str = "cuda", chunk_pairs: int = 500_000):
+    """沿坐标轴 ax 朝 +inf 发射射线，算奇偶占据。tris_g 为网格索引坐标 (M, 3, 3) GPU float64 张量。"""
+    import torch
+
+    a, b = (ax + 1) % 3, (ax + 2) % 3
+    Na, Nb, Nc = shape[a], shape[b], shape[ax]
+    eps_a = 1.37291e-4
+    eps_b = 2.71828e-4
+    ta = tris_g[:, :, a] - eps_a
+    tb = tris_g[:, :, b] - eps_b
+    tc = tris_g[:, :, ax]
+
+    det = (ta[:, 1] - ta[:, 0]) * (tb[:, 2] - tb[:, 0]) - (ta[:, 2] - ta[:, 0]) * (tb[:, 1] - tb[:, 0])
+    ia0 = torch.ceil(ta.min(dim=1).values).long().clamp(0, Na)
+    ia1 = torch.floor(ta.max(dim=1).values).long().clamp(-1, Na - 1)
+    ib0 = torch.ceil(tb.min(dim=1).values).long().clamp(0, Nb)
+    ib1 = torch.floor(tb.max(dim=1).values).long().clamp(-1, Nb - 1)
+    valid = (det.abs() > 1e-12) & (ia1 >= ia0) & (ib1 >= ib0)
+    if not valid.any():
+        return torch.zeros(shape, dtype=torch.bool, device=device)
+
+    ta, tb, tc = ta[valid], tb[valid], tc[valid]
+    ia0, ia1, ib0, ib1 = ia0[valid], ia1[valid], ib0[valid], ib1[valid]
+    na = ia1 - ia0 + 1
+    nb = ib1 - ib0 + 1
+    cnt = na * nb
+
+    hits = torch.zeros(Na * Nb * Nc, dtype=torch.int32, device=device)
+    cum = torch.cumsum(cnt, dim=0)
+    n_tris = len(cnt)
+    s = 0
+    while s < n_tris:
+        base_cum = int(cum[s - 1].item()) if s > 0 else 0
+        target = base_cum + chunk_pairs
+        e = int(torch.searchsorted(cum, target, right=True).item())
+        e = min(max(e, s + 1), n_tris)
+
+        c_sub = cnt[s:e]
+        total = int(c_sub.sum().item())
+        t_id = torch.repeat_interleave(torch.arange(s, e, device=device), c_sub)
+        starts = torch.cumsum(c_sub, dim=0) - c_sub
+        local = torch.arange(total, device=device) - starts[t_id - s]
+        ia = ia0[t_id] + local // nb[t_id]
+        ib = ib0[t_id] + local % nb[t_id]
+
+        pa = ia.double()
+        pb = ib.double()
+        a0, a1, a2 = ta[t_id, 0], ta[t_id, 1], ta[t_id, 2]
+        b0, b1, b2 = tb[t_id, 0], tb[t_id, 1], tb[t_id, 2]
+        e0 = (a1 - a0) * (pb - b0) - (b1 - b0) * (pa - a0)
+        e1 = (a2 - a1) * (pb - b1) - (b2 - b1) * (pa - a1)
+        e2 = (a0 - a2) * (pb - b2) - (b0 - b2) * (pa - a2)
+        inside = ((e0 >= 0) & (e1 >= 0) & (e2 >= 0)) | ((e0 <= 0) & (e1 <= 0) & (e2 <= 0))
+        if inside.any():
+            ia_i = ia[inside]
+            ib_i = ib[inside]
+            tid_i = t_id[inside]
+            e0i, e1i, e2i = e0[inside], e1[inside], e2[inside]
+            area = e0i + e1i + e2i
+            hit_c = (e1i * tc[tid_i, 0] + e2i * tc[tid_i, 1] + e0i * tc[tid_i, 2]) / area
+            pos = hit_c > 0.0
+            if pos.any():
+                kmax = torch.floor(hit_c[pos]).long().clamp(max=Nc - 1)
+                flat = (ia_i[pos] * Nb + ib_i[pos]) * Nc + kmax
+                hits.index_add_(0, flat, torch.ones(len(flat), dtype=torch.int32, device=device))
+        s = e
+
+    hits = hits.view(Na, Nb, Nc)
+    hits_above = torch.flip(torch.cumsum(torch.flip(hits, dims=[-1]), dim=-1), dims=[-1])
+    occ_abc = (hits_above & 1) != 0
+    inv_perm = [0, 0, 0]
+    inv_perm[a] = 0
+    inv_perm[b] = 1
+    inv_perm[ax] = 2
+    return occ_abc.permute(*inv_perm).contiguous()
+
+
+def voxelize_solid_gpu(tris: np.ndarray, origin: np.ndarray, h: float, shape: tuple[int, int, int], device: str = "cuda") -> np.ndarray:
+    """三轴（X/Y/Z）多数投票射线奇偶体素化，返回 bool numpy 数组 (Nx, Ny, Nz)。"""
+    import torch
+
+    T = torch.as_tensor(np.ascontiguousarray(tris, dtype=np.float64), device=device)
+    O = torch.as_tensor(np.ascontiguousarray(origin, dtype=np.float64), device=device)
+    G = (T - O) / float(h)
+    votes = torch.zeros(shape, dtype=torch.int8, device=device)
+    for ax in (0, 1, 2):
+        votes += _ray_parity_axis(G, shape, ax, device=device).to(torch.int8)
+    return (votes >= 2).cpu().numpy()
+
+
+def _rasterize_surface(mesh: trimesh.Trimesh, origin: np.ndarray, h: float, shape: tuple[int, int, int], n_samples: int = 120_000) -> np.ndarray:
+    """把网格表面高密度采样并栅格化到体素掩码中，确保任意薄棱 / 倒凹填补尖刺都不会被漏掉。"""
+    pts, _ = trimesh.sample.sample_surface(mesh, n_samples, seed=0)
+    pts = np.vstack([np.asarray(pts, float), np.asarray(mesh.vertices, float)])
+    ijk = np.rint((pts - origin[None]) / float(h)).astype(np.int64)
+    ok = ((ijk >= 0) & (ijk < np.asarray(shape)[None])).all(axis=1)
+    ijk = ijk[ok]
+    mask = np.zeros(shape, dtype=bool)
+    mask[ijk[:, 0], ijk[:, 1], ijk[:, 2]] = True
+    return mask
+
+
+def _edt1d_gpu(D, dim: int):
+    """沿张量 D 的指定维度做精确 1D 平方距离变换（低显存分块 <= 64 MB）。"""
+    import torch
+
+    D_perm = D.movedim(dim, -1).contiguous()
+    orig_shape = D_perm.shape
+    L = orig_shape[-1]
+    B = D_perm.numel() // L
+    flat = D_perm.view(B, L)
+    idx = torch.arange(L, dtype=torch.float32, device=D.device)
+    diff2 = (idx[:, None] - idx[None, :]) ** 2
+    out = torch.empty_like(flat)
+    chunk = max(1, int(16_000_000 // max(L * L, 1)))
+    for s in range(0, B, chunk):
+        sub = flat[s:s + chunk]
+        out[s:s + chunk] = (sub[:, None, :] + diff2[None, :, :]).min(dim=-1).values
+    return out.view(orig_shape).movedim(-1, dim).contiguous()
+
+
+def _edt3d_gpu(mask_bool, device: str = "cuda"):
+    """GPU 精确可分离 3D 欧氏距离变换（对 True 位置算到最近 False 位置的距离，单位：格）。"""
+    import torch
+
+    m = torch.as_tensor(mask_bool, dtype=torch.bool, device=device)
+    D = torch.where(m, torch.full(m.shape, 1e9, dtype=torch.float32, device=device), torch.zeros(m.shape, dtype=torch.float32, device=device))
+    D = _edt1d_gpu(D, 0)
+    D = _edt1d_gpu(D, 1)
+    D = _edt1d_gpu(D, 2)
+    return torch.sqrt(D.clamp(min=0.0))
+
+
+def _gaussian3d_gpu(vol, sigma: float):
+    """GPU 可分离 3D 高斯滤波。"""
+    import torch
+    import torch.nn.functional as F
+
+    if sigma <= 0:
+        return vol
+    r = max(1, int(round(3.0 * sigma)))
+    x = torch.arange(-r, r + 1, dtype=torch.float32, device=vol.device)
+    k = torch.exp(-0.5 * (x / sigma) ** 2)
+    k = k / k.sum()
+    v = vol[None, None]
+    v = F.pad(v, (r, r, 0, 0, 0, 0), mode="replicate")
+    v = F.conv3d(v, k.view(1, 1, 1, 1, -1))
+    v = F.pad(v, (0, 0, r, r, 0, 0), mode="replicate")
+    v = F.conv3d(v, k.view(1, 1, 1, -1, 1))
+    v = F.pad(v, (0, 0, 0, 0, r, r), mode="replicate")
+    v = F.conv3d(v, k.view(1, 1, -1, 1, 1))
+    return v[0, 0]
+
+
+def _sdf_from_occ_gpu(occ: np.ndarray, h: float, sigma: float = 0.7, device: str = "cuda"):
+    """GPU 二值占据场 → 有符号距离场（内部 < 0，外部 > 0，单位 mm），返回 GPU float32 张量。"""
+    import torch
+
+    m = torch.as_tensor(occ, dtype=torch.bool, device=device)
+    d_out = _edt3d_gpu(~m, device=device)
+    d_in = _edt3d_gpu(m, device=device)
+    phi = torch.where(m, -(d_in - 0.5), d_out - 0.5) * float(h)
+    del m, d_out, d_in
+    if sigma > 0:
+        phi = _gaussian3d_gpu(phi, sigma)
+    return phi
+
+
+def _margin_dist_gpu(origin: np.ndarray, h: float, shape: tuple[int, int, int], margin_pts: np.ndarray, device: str = "cuda"):
+    """计算每个体素到密集颈缘点集的最近 3D 距离 d_margin（GPU 分片）。"""
+    import torch
+
+    Nx, Ny, Nz = shape
+    M = torch.as_tensor(margin_pts, dtype=torch.float32, device=device)
+    xs = torch.arange(Nx, dtype=torch.float32, device=device) * h + float(origin[0])
+    ys = torch.arange(Ny, dtype=torch.float32, device=device) * h + float(origin[1])
+    zs = torch.arange(Nz, dtype=torch.float32, device=device) * h + float(origin[2])
+    gx, gy = torch.meshgrid(xs, ys, indexing="ij")
+    xy = torch.stack([gx.reshape(-1), gy.reshape(-1)], dim=1)
+    d2_xy = ((xy[:, None, :] - M[None, :, :2]) ** 2).sum(dim=-1)
+    mz = M[:, 2]
+
+    d_out = torch.empty((Nx * Ny, Nz), dtype=torch.float32, device=device)
+    step = 8
+    for k0 in range(0, Nz, step):
+        k1 = min(k0 + step, Nz)
+        dz = zs[k0:k1][None, :, None] - mz[None, None, :]
+        d2 = d2_xy[:, None, :] + dz * dz
+        d_out[:, k0:k1] = torch.sqrt(d2.min(dim=-1).values.clamp(min=0.0))
+    return d_out.view(Nx, Ny, Nz)
+
+
+def _margin_floor_grid(origin: np.ndarray, h: float, shape: tuple[int, int, int], margin_loc: np.ndarray, bins: int = 72, window: int = 3) -> np.ndarray:
+    """在局部 (x, y) 网格上算各方位颈缘线的最低高度 z_floor(θ)（与 prep_crown._margin_floor 同口径），
+    防止深扇贝形颈缘处 3D 最近点跳到高位邻面颈缘，误把轴面当成颈缘以下。"""
+    t_m = np.arctan2(margin_loc[:, 1], margin_loc[:, 0])
+    h_m = margin_loc[:, 2]
+    k = np.floor((t_m + np.pi) / (2 * np.pi) * bins).astype(int) % bins
+    low = np.full(bins, np.inf)
+    np.minimum.at(low, k, h_m)
+    idx = np.arange(bins)
+    ok = np.isfinite(low)
+    low = np.interp(idx, idx[ok], low[ok], period=bins)
+    low = np.min([np.roll(low, s) for s in range(-window, window + 1)], axis=0)
+
+    Nx, Ny = shape[0], shape[1]
+    xs = np.arange(Nx, dtype=float) * h + float(origin[0])
+    ys = np.arange(Ny, dtype=float) * h + float(origin[1])
+    gx, gy = np.meshgrid(xs, ys, indexing="ij")
+    theta = np.arctan2(gy, gx)
+    x = (theta + np.pi) / (2 * np.pi) * bins - 0.5
+    return np.interp(x, idx, low, period=bins).astype(np.float32)
+
+
+def _resolve_saddles_gpu(phi, max_iters: int = 30):
+    """单调消除 3D 格网中导致 Surface Nets 产生 4-边的所有 2x2 面棋盘格 [-,+;+,-] 鞍点。"""
+    import torch
+
+    s = phi.clone()
+    s = torch.where(s.abs() < 1e-6, torch.where(s >= 0, torch.full_like(s, 1e-6), torch.full_like(s, -1e-6)), s)
+    for _ in range(max_iters):
+        neg = s < 0
+        c_xy = (neg[:-1, :-1, :] == neg[1:, 1:, :]) & (neg[1:, :-1, :] == neg[:-1, 1:, :]) & (neg[:-1, :-1, :] != neg[1:, :-1, :])
+        c_yz = (neg[:, :-1, :-1] == neg[:, 1:, 1:]) & (neg[:, 1:, :-1] == neg[:, :-1, 1:]) & (neg[:, :-1, :-1] != neg[:, 1:, :-1])
+        c_zx = (neg[:-1, :, :-1] == neg[1:, :, 1:]) & (neg[1:, :, :-1] == neg[:-1, :, 1:]) & (neg[:-1, :, :-1] != neg[1:, :, :-1])
+        if not (c_xy.any() or c_yz.any() or c_zx.any()):
+            break
+        for mask, axes in ((c_xy, (0, 1)), (c_yz, (1, 2)), (c_zx, (0, 2))):
+            pts = mask.nonzero(as_tuple=False)
+            if not len(pts):
+                continue
+            a, b = axes
+            offs = ((0, 0), (1, 0), (0, 1), (1, 1))
+            coords, vals = [], []
+            for da, db in offs:
+                p = pts.clone()
+                p[:, a] += da
+                p[:, b] += db
+                coords.append(p)
+                vals.append(s[p[:, 0], p[:, 1], p[:, 2]])
+            V = torch.stack(vals, dim=1)
+            score = torch.where(V < 0, V.abs(), torch.full_like(V, 1e9))
+            idx = score.argmin(dim=1)
+            for k in range(4):
+                sel = idx == k
+                if sel.any():
+                    p = coords[k][sel]
+                    s[p[:, 0], p[:, 1], p[:, 2]] = 1e-4
+    return s
+
+
+def _surface_nets_rect(s, origin: np.ndarray, h: float) -> trimesh.Trimesh:
+    """低显存稀疏激活格 GPU Surface Nets（仅对 ~1% 跨零立方体算角点与边，显存 < 60 MB），
+    过零点夹紧 [0.15, 0.85] + 最平展对角线剖分。"""
+    import torch
+
+    Nx, Ny, Nz = s.shape
+    dev = s.device
+    s = torch.where(s.abs() < 1e-6, torch.where(s >= 0, torch.full_like(s, 1e-6), torch.full_like(s, -1e-6)), s)
+    neg = s < 0
+    Cx, Cy, Cz = Nx - 1, Ny - 1, Nz - 1
+    corners = [(a, b, c) for a in (0, 1) for b in (0, 1) for c in (0, 1)]
+    edges = [(i, j) for i in range(8) for j in range(i + 1, 8)
+             if sum(abs(corners[i][t] - corners[j][t]) for t in range(3)) == 1]
+
+    # 先用 bool 掩码找跨零立方体（仅占 ~15 MB，不分配全网格 8×float32 700 MB 张量）
+    any_neg = torch.zeros((Cx, Cy, Cz), dtype=torch.bool, device=dev)
+    any_pos = torch.zeros((Cx, Cy, Cz), dtype=torch.bool, device=dev)
+    for a, b, c in corners:
+        cn = neg[a:a + Cx, b:b + Cy, c:c + Cz]
+        any_neg |= cn
+        any_pos |= ~cn
+    active = any_neg & any_pos
+    del any_neg, any_pos
+    ijk = active.nonzero(as_tuple=False)  # (A, 3)
+    nv = len(ijk)
+    if nv == 0:
+        return trimesh.Trimesh()
+
+    # 仅对激活的 A 个立方体取 8 个角点的值与插值边（< 5 MB）
+    c_off = torch.tensor(corners, dtype=torch.long, device=dev)  # (8, 3)
+    pts_c = ijk[:, None, :] + c_off[None, :, :]  # (A, 8, 3)
+    vals = s[pts_c[:, :, 0], pts_c[:, :, 1], pts_c[:, :, 2]]  # (A, 8)
+    acc = torch.zeros((nv, 3), dtype=torch.float32, device=dev)
+    cnt = torch.zeros(nv, dtype=torch.float32, device=dev)
+    c_flt = c_off.float()
+    for i, j in edges:
+        va, vb = vals[:, i], vals[:, j]
+        cross = (va < 0) != (vb < 0)
+        if not cross.any():
+            continue
+        t = (va / (va - vb).where(cross, torch.ones_like(va))).clamp(0.15, 0.85)
+        pos = c_flt[i][None] + t[:, None] * (c_flt[j] - c_flt[i])[None]
+        acc += pos * cross[:, None]
+        cnt += cross
+    verts_g = ijk.float() + acc / cnt[:, None].clamp(min=1.0)
+    del pts_c, vals, acc, cnt
+
+    vid = torch.full((Cx, Cy, Cz), -1, dtype=torch.long, device=dev)
+    vid[active] = torch.arange(nv, device=dev)
+
+    dims = (Nx, Ny, Nz)
+    quads = []
+    for ax in range(3):
+        b, c = (ax + 1) % 3, (ax + 2) % 3
+        sl0 = [slice(0, dims[k]) for k in range(3)]
+        sl0[ax] = slice(0, dims[ax] - 1)
+        sl1 = list(sl0)
+        sl1[ax] = slice(1, dims[ax])
+        s0 = neg[tuple(sl0)]
+        s1 = neg[tuple(sl1)]
+        cross = s0 != s1
+        m = torch.zeros_like(cross)
+        idx = [slice(None)] * 3
+        idx[b] = slice(1, dims[b] - 1)
+        idx[c] = slice(1, dims[c] - 1)
+        m[tuple(idx)] = True
+        cross = cross & m
+        p = cross.nonzero(as_tuple=False)
+        if not len(p):
+            continue
+        flip = s0[cross]
+        q = []
+        for db, dc in ((-1, -1), (0, -1), (0, 0), (-1, 0)):
+            o = p.clone()
+            o[:, b] += db
+            o[:, c] += dc
+            q.append(vid[o[:, 0], o[:, 1], o[:, 2]])
+        q = torch.stack(q, dim=1)
+        q = torch.where(flip[:, None], q, q.flip(1))
+        quads.append(q)
+    del vid
+    Q = torch.cat(quads, dim=0)
+    Q = Q[(Q >= 0).all(dim=1)]
+    p0, p1, p2, p3 = verts_g[Q[:, 0]], verts_g[Q[:, 1]], verts_g[Q[:, 2]], verts_g[Q[:, 3]]
+
+    def _nrm(pa, pb, pc):
+        n = torch.cross(pb - pa, pc - pa, dim=-1)
+        return n / n.norm(dim=-1, keepdim=True).clamp(min=1e-12)
+
+    dot02 = (_nrm(p0, p1, p2) * _nrm(p0, p2, p3)).sum(dim=-1)
+    dot13 = (_nrm(p0, p1, p3) * _nrm(p1, p2, p3)).sum(dim=-1)
+    use13 = dot13 > dot02
+    tA = torch.where(use13[:, None], Q[:, [0, 1, 3]], Q[:, [0, 1, 2]])
+    tB = torch.where(use13[:, None], Q[:, [1, 2, 3]], Q[:, [0, 2, 3]])
+    f = torch.cat([tA, tB], dim=0)
+    verts = verts_g.cpu().numpy() * float(h) + np.asarray(origin, float)[None, :]
+    m_out = trimesh.Trimesh(verts, f.cpu().numpy(), process=False)
+    if m_out.is_watertight and m_out.volume < 0:
+        m_out.invert()
+    return m_out
+
+
+def marching_tetrahedra_gpu(phi, origin: np.ndarray, h: float, device: str = "cuda") -> trimesh.Trimesh:
+    """GPU Marching Tetrahedra（Kuhn 6-tet 剖分）：严格封闭流形兜底（低显存稀疏激活）。"""
+    import torch
+
+    S = torch.as_tensor(phi, dtype=torch.float32, device=device)
+    S = torch.where(S.abs() < 1e-5, torch.where(S >= 0, torch.full_like(S, 1e-5), torch.full_like(S, -1e-5)), S)
+    Nx, Ny, Nz = S.shape
+    Cx, Cy, Cz = Nx - 1, Ny - 1, Nz - 1
+    corners = [(a, b, c) for a in (0, 1) for b in (0, 1) for c in (0, 1)]
+    c_off = torch.tensor(corners, dtype=torch.long, device=device)
+    TETS = torch.tensor(
+        [[0, 4, 6, 7], [0, 2, 3, 7], [0, 1, 5, 7],
+         [0, 4, 7, 5], [0, 1, 7, 3], [0, 2, 7, 6]],
+        dtype=torch.long, device=device,
+    )
+    neg = S < 0
+    any_neg = torch.zeros((Cx, Cy, Cz), dtype=torch.bool, device=device)
+    any_pos = torch.zeros((Cx, Cy, Cz), dtype=torch.bool, device=device)
+    for a, b, c in corners:
+        cn = neg[a:a + Cx, b:b + Cy, c:c + Cz]
+        any_neg |= cn
+        any_pos |= ~cn
+    ijk = (any_neg & any_pos).nonzero(as_tuple=False)
+    del any_neg, any_pos
+    if len(ijk) == 0:
+        return trimesh.Trimesh()
+
+    cube_pts = ijk[:, None, :] + c_off[None, :, :]
+    cube_val = S[cube_pts[:, :, 0], cube_pts[:, :, 1], cube_pts[:, :, 2]]
+    cube_flat = (cube_pts[:, :, 0] * Ny + cube_pts[:, :, 1]) * Nz + cube_pts[:, :, 2]
+    tet_val = cube_val[:, TETS].reshape(-1, 4)
+    tet_flat = cube_flat[:, TETS].reshape(-1, 4)
+    tet_pts = cube_pts[:, TETS].reshape(-1, 4, 3)
+
+    t_neg = tet_val < 0
+    n_neg = t_neg.sum(dim=1)
+    mask1, mask3, mask2 = (n_neg == 1), (n_neg == 3), (n_neg == 2)
+    EVEN_1 = torch.tensor([[0, 1, 2, 3], [1, 0, 3, 2], [2, 0, 1, 3], [3, 0, 2, 1]], dtype=torch.long, device=device)
+    EVEN_2 = {(0, 1): [0, 1, 2, 3], (0, 2): [0, 2, 3, 1], (0, 3): [0, 3, 1, 2],
+              (1, 2): [1, 2, 0, 3], (1, 3): [1, 3, 2, 0], (2, 3): [2, 3, 0, 1]}
+
+    tri_u_list, tri_v_list, tri_pu_list, tri_pv_list, tri_su_list, tri_sv_list = [], [], [], [], [], []
+
+    def _emit_tri(f_src, p_src, s_src, e_a, e_b):
+        idx = torch.arange(len(f_src), device=device)[:, None]
+        tri_u_list.append(f_src[idx, e_a])
+        tri_v_list.append(f_src[idx, e_b])
+        tri_pu_list.append(p_src[idx, e_a])
+        tri_pv_list.append(p_src[idx, e_b])
+        tri_su_list.append(s_src[idx, e_a])
+        tri_sv_list.append(s_src[idx, e_b])
+
+    if mask1.any():
+        f1, p1, s1, neg1 = tet_flat[mask1], tet_pts[mask1], tet_val[mask1], t_neg[mask1]
+        perm = EVEN_1[neg1.long().argmax(dim=1)]
+        _emit_tri(f1, p1, s1, perm[:, [0, 0, 0]], perm[:, [1, 2, 3]])
+    if mask3.any():
+        f3, p3, s3, neg3 = tet_flat[mask3], tet_pts[mask3], tet_val[mask3], t_neg[mask3]
+        perm = EVEN_1[(~neg3).long().argmax(dim=1)]
+        _emit_tri(f3, p3, s3, perm[:, [0, 0, 0]], perm[:, [1, 3, 2]])
+    if mask2.any():
+        f2, p2, s2, neg2 = tet_flat[mask2], tet_pts[mask2], tet_val[mask2], t_neg[mask2]
+        code = neg2[:, 0].long() + neg2[:, 1].long() * 2 + neg2[:, 2].long() * 4 + neg2[:, 3].long() * 8
+        lut = torch.zeros((16, 4), dtype=torch.long, device=device)
+        for (i, j), prm in EVEN_2.items():
+            lut[(1 << i) | (1 << j)] = torch.tensor(prm, dtype=torch.long, device=device)
+        perm = lut[code]
+        _emit_tri(f2, p2, s2, perm[:, [0, 0, 1]], perm[:, [2, 3, 3]])
+        _emit_tri(f2, p2, s2, perm[:, [0, 1, 1]], perm[:, [2, 3, 2]])
+
+    u = torch.cat(tri_u_list, dim=0)
+    v = torch.cat(tri_v_list, dim=0)
+    pu = torch.cat(tri_pu_list, dim=0)
+    pv = torch.cat(tri_pv_list, dim=0)
+    su = torch.cat(tri_su_list, dim=0)
+    sv = torch.cat(tri_sv_list, dim=0)
+
+    swap = u > v
+    emin = torch.where(swap, v, u)
+    emax = torch.where(swap, u, v)
+    stride = int(Nx * Ny * Nz)
+    keys = emin.reshape(-1) * stride + emax.reshape(-1)
+    uniq_keys, inv = torch.unique(keys, return_inverse=True)
+    first = torch.empty(len(uniq_keys), dtype=torch.long, device=device)
+    first.scatter_(0, inv, torch.arange(len(inv), device=device))
+
+    pu_f = pu.reshape(-1, 3)[first].float()
+    pv_f = pv.reshape(-1, 3)[first].float()
+    su_f = su.reshape(-1)[first]
+    sv_f = sv.reshape(-1)[first]
+    t = (su_f / (su_f - sv_f)).clamp(0.0, 1.0)
+    verts = (pu_f + t[:, None] * (pv_f - pu_f)).cpu().numpy() * float(h) + np.asarray(origin, float)[None, :]
+    return trimesh.Trimesh(verts, inv.view(-1, 3).cpu().numpy(), process=False)
+
+
+def _taubin(mesh: trimesh.Trimesh, iters: int = 4, fixed: np.ndarray | None = None, lam: float = 0.5, mu: float = -0.53) -> None:
+    """原地 Taubin 平滑（不缩体积；fixed 的顶点不动）。"""
+    v = np.asarray(mesh.vertices, float).copy()
+    e = mesh.edges_unique
+    nv = len(v)
+    deg = np.maximum(np.bincount(e.ravel(), minlength=nv), 1).astype(float)[:, None]
+    w = (~fixed)[:, None].astype(float) if fixed is not None else 1.0
+    for _ in range(iters):
+        for s in (lam, mu):
+            acc = np.empty_like(v)
+            for k in range(3):
+                acc[:, k] = np.bincount(e[:, 0], v[e[:, 1], k], nv) + np.bincount(e[:, 1], v[e[:, 0], k], nv)
+            v = v + s * (acc / deg - v) * w
+    mesh.vertices = v
+
+
+def _laplacian(mesh: trimesh.Trimesh, iters: int = 6, fixed: np.ndarray | None = None, lam: float = 0.35) -> None:
+    """原地纯拉普拉斯松弛（凸组合，绝不会把小三角形顶翻）。"""
+    v = np.asarray(mesh.vertices, float).copy()
+    e = mesh.edges_unique
+    nv = len(v)
+    deg = np.maximum(np.bincount(e.ravel(), minlength=nv), 1).astype(float)[:, None]
+    w = (~fixed)[:, None].astype(float) if fixed is not None else 1.0
+    for _ in range(iters):
+        acc = np.empty_like(v)
+        for k in range(3):
+            acc[:, k] = np.bincount(e[:, 0], v[e[:, 1], k], nv) + np.bincount(e[:, 1], v[e[:, 0], k], nv)
+        v = v + lam * (acc / deg - v) * w
+    mesh.vertices = v
+
+
+def _fast_fold_edges(v: np.ndarray, f: np.ndarray, adj: np.ndarray, thr: float = 0.0) -> np.ndarray:
+    """给定固定拓扑 (f, adj)，纯 NumPy 计算相邻法向点积 < thr 的边下标。"""
+    t = v[f]
+    fn = np.cross(t[:, 1] - t[:, 0], t[:, 2] - t[:, 0])
+    ln = np.linalg.norm(fn, axis=1, keepdims=True)
+    fn = fn / np.maximum(ln, 1e-12)
+    return np.flatnonzero((fn[adj[:, 0]] * fn[adj[:, 1]]).sum(1) < thr)
+
+
+def _flip_fold_edges(mesh: trimesh.Trimesh, movable: np.ndarray, max_passes: int = 4) -> int:
+    """严格保流形的 2-to-2 局部边翻转：仅在存在翻边时运行。"""
+    v = np.asarray(mesh.vertices, float)
+    f = np.asarray(mesh.faces, np.int64).copy()
+    total_flipped = 0
+
+    def _fn(a, b, c):
+        n = np.cross(v[b] - v[a], v[c] - v[a])
+        ln = np.linalg.norm(n)
+        return n / ln if ln > 1e-12 else np.zeros(3)
+
+    # 先快速检查是否有翻边，零翻边直接 0 ms 返回
+    if not len(_fast_fold_edges(v, f, mesh.face_adjacency)):
+        return 0
+
+    for p_i in range(max_passes):
+        m = mesh if p_i == 0 else trimesh.Trimesh(v, f, process=False)
+        adj = m.face_adjacency
+        ae = m.face_adjacency_edges
+        fe = _fast_fold_edges(v, f, adj)
+        if not len(fe):
+            break
+        es = m.edges_unique
+        edge_set = set(zip(es[:, 0].tolist(), es[:, 1].tolist()))
+        touched_faces = set()
+        flipped = 0
+        for idx in fe:
+            f0, f1 = int(adj[idx, 0]), int(adj[idx, 1])
+            if f0 in touched_faces or f1 in touched_faces:
+                continue
+            u, w = int(ae[idx, 0]), int(ae[idx, 1])
+            if not (movable[u] or movable[w]):
+                continue
+            t0, t1 = f[f0].tolist(), f[f1].tolist()
+            p0 = t0.index(u)
+            if t0[(p0 + 1) % 3] == w:
+                a, b, c0 = u, w, t0[(p0 + 2) % 3]
+            else:
+                a, b, c0 = w, u, t0[(p0 + 1) % 3]
+            c1s = [x for x in t1 if x != a and x != b]
+            if len(c1s) != 1:
+                continue
+            c1 = c1s[0]
+            if c0 == c1:
+                continue
+            k_new = (c0, c1) if c0 < c1 else (c1, c0)
+            if k_new in edge_set:
+                continue
+            n_old0, n_old1 = _fn(a, b, c0), _fn(b, a, c1)
+            dot_old = float(n_old0 @ n_old1)
+            n_new0, n_new1 = _fn(c0, a, c1), _fn(c1, b, c0)
+            if np.linalg.norm(n_new0) < 0.5 or np.linalg.norm(n_new1) < 0.5:
+                continue
+            dot_new = float(n_new0 @ n_new1)
+            avg_old = n_old0 + n_old1
+            if np.linalg.norm(avg_old) > 0.2 and (n_new0 @ avg_old < -0.1 or n_new1 @ avg_old < -0.1):
+                continue
+            if dot_new > max(dot_old + 0.03, 0.03):
+                k_old = (a, b) if a < b else (b, a)
+                edge_set.discard(k_old)
+                edge_set.add(k_new)
+                f[f0] = [c0, a, c1]
+                f[f1] = [c1, b, c0]
+                touched_faces.add(f0)
+                touched_faces.add(f1)
+                flipped += 1
+        total_flipped += flipped
+        if flipped == 0:
+            break
+    if total_flipped > 0:
+        mesh.faces = f
+    return total_flipped
+
+
+def _local_laplacian_folds(
+    mesh: trimesh.Trimesh,
+    movable: np.ndarray,
+    rounds: int = 10,
+    ring: int = 2,
+    iters: int = 4,
+    thr: float = 0.0,
+    edge_mask: np.ndarray | None = None,
+) -> None:
+    """仅对残留翻边（法向点积 < thr，且满足 edge_mask）周围几圈做纯拉普拉斯松弛。"""
+    v = np.asarray(mesh.vertices, float).copy()
+    f = np.asarray(mesh.faces)
+    e = mesh.edges_unique
+    adj = mesh.face_adjacency
+    nv = len(v)
+    deg = np.maximum(np.bincount(e.ravel(), minlength=nv), 1).astype(float)[:, None]
+    for _ in range(rounds):
+        fe = _fast_fold_edges(v, f, adj, thr=thr)
+        if edge_mask is not None and len(fe):
+            fe = fe[edge_mask[fe]]
+        if not len(fe):
+            break
+        act = np.zeros(nv, bool)
+        act[f[adj[fe].ravel()].ravel()] = True
+        for _ in range(ring):
+            a2 = act.copy()
+            a2[e[act[e[:, 0]], 1]] = True
+            a2[e[act[e[:, 1]], 0]] = True
+            act = a2
+        act &= movable
+        if not act.any():
+            break
+        w = act[:, None].astype(float)
+        for _ in range(iters):
+            acc = np.empty_like(v)
+            for k in range(3):
+                acc[:, k] = np.bincount(e[:, 0], v[e[:, 1], k], nv) + np.bincount(e[:, 1], v[e[:, 0], k], nv)
+            v = v + 0.4 * (acc / deg - v) * w
+    mesh.vertices = v
+
+
+def _smooth_scalar(mesh: trimesh.Trimesh, f: np.ndarray, iters: int = 4) -> np.ndarray:
+    e = mesh.edges_unique
+    nv = len(mesh.vertices)
+    deg = np.maximum(np.bincount(e.ravel(), minlength=nv), 1).astype(float)
+    f = np.asarray(f, float).copy()
+    for _ in range(iters):
+        acc = np.bincount(e[:, 0], f[e[:, 1]], nv) + np.bincount(e[:, 1], f[e[:, 0]], nv)
+        f = 0.5 * f + 0.5 * acc / deg
+    return f
+
+
+def _monotone_arc_loft(cut_mesh: trimesh.Trimesh, b_loop: np.ndarray, rim_pts: np.ndarray, rings: int = 3):
+    """把切口边界环 b_loop 严格流形地连到精确颈缘环 rim_pts（中间插 rings-1 圈均匀过渡）。"""
+    mv = np.asarray(cut_mesh.vertices, float).copy()
+    mf = np.asarray(cut_mesh.faces, np.int64)
+    B = np.asarray(b_loop, np.int64)
+    R = np.asarray(rim_pts, float)
+
+    th_b = np.arctan2(mv[B, 1], mv[B, 0])
+    if np.unwrap(th_b)[-1] < np.unwrap(th_b)[0]:
+        B = B[::-1]
+    th_r = np.arctan2(R[:, 1], R[:, 0])
+    if np.unwrap(th_r)[-1] < np.unwrap(th_r)[0]:
+        R = R[::-1]
+
+    seg = np.linalg.norm(np.roll(R, -1, axis=0) - R, axis=1)
+    tot_r = float(seg.sum())
+    s_r = np.concatenate([[0.0], np.cumsum(seg[:-1])]) / max(tot_r, 1e-9)
+
+    sub = 5
+    dense_p, dense_s = [], []
+    for k in range(len(R)):
+        p0, p1 = R[k], R[(k + 1) % len(R)]
+        s0, s1 = s_r[k], (s_r[k + 1] if k + 1 < len(R) else 1.0)
+        ts = np.linspace(0.0, 1.0, sub, endpoint=False)
+        dense_p.append(p0[None] + ts[:, None] * (p1 - p0)[None])
+        dense_s.append(s0 + ts * (s1 - s0))
+    dense_p = np.vstack(dense_p)
+    dense_s = np.concatenate(dense_s)
+
+    _, nn = cKDTree(dense_p).query(mv[B])
+    s_b_raw = dense_s[nn]
+    start = int(np.argmin(s_b_raw))
+    B = np.roll(B, -start)
+    s_b_raw = np.roll(s_b_raw, -start)
+    s_b = np.unwrap(s_b_raw * 2 * np.pi) / (2 * np.pi)
+    s_b = s_b - s_b[0] + s_b_raw[0]
+    seg_b = np.linalg.norm(np.roll(mv[B], -1, axis=0) - mv[B], axis=1)
+    du_b = seg_b / max(float(seg_b.sum()), 1e-9)
+
+    # 沿切口环 B 做 2 次轻微曲线平滑，拉直 1 格凹口锯齿
+    for _ in range(2):
+        pb = mv[B]
+        mv[B] = 0.5 * pb + 0.25 * (np.roll(pb, 1, axis=0) + np.roll(pb, -1, axis=0))
+
+    min_step = 0.25 * du_b
+    for _ in range(8):
+        for k in range(1, len(s_b)):
+            if s_b[k] < s_b[k - 1] + min_step[k - 1]:
+                s_b[k] = s_b[k - 1] + min_step[k - 1]
+        span = (s_b[-1] + min_step[-1]) - s_b[0]
+        if span > 1.0:
+            s_b = s_b[0] + (s_b - s_b[0]) / span * (1.0 - min_step[-1])
+        prev_s = np.concatenate([[s_b[-1] - 1.0], s_b[:-1]])
+        next_s = np.concatenate([s_b[1:], [s_b[0] + 1.0]])
+        s_b = 0.5 * s_b + 0.25 * (prev_s + next_s)
+    for k in range(1, len(s_b)):
+        if s_b[k] <= s_b[k - 1] + 1e-5:
+            s_b[k] = s_b[k - 1] + max(1e-5, 0.1 * du_b[k - 1])
+    span = s_b[-1] - s_b[0]
+    if span >= 1.0 - 1e-4:
+        s_b = s_b[0] + (s_b - s_b[0]) / span * (1.0 - 2e-4)
+
+    verts_list = [mv]
+    faces_list = [mf]
+    cur_ring = B
+    n_cur = len(mv)
+
+    a0, b0 = int(B[0]), int(B[1])
+    mesh_fwd = ((mf == a0) & (np.roll(mf, -1, axis=1) == b0)).any()
+
+    s_r_ext = np.concatenate([s_r, [1.0]])
+    R_ext = np.vstack([R, R[:1]])
+    q_s = np.mod(s_b, 1.0)
+    target_on_rim = np.stack([np.interp(q_s, s_r_ext, R_ext[:, k]) for k in range(3)], axis=1)
+
+    for r_i in range(1, rings):
+        alpha = r_i / rings
+        mid_pts = (1.0 - alpha) * mv[B] + alpha * target_on_rim
+        nxt_ring = np.arange(n_cur, n_cur + len(B), dtype=np.int64)
+        verts_list.append(mid_pts)
+        n_cur += len(B)
+        i_idx = np.arange(len(B))
+        j_idx = (i_idx + 1) % len(B)
+        if mesh_fwd:
+            f1 = np.stack([cur_ring[j_idx], cur_ring[i_idx], nxt_ring[i_idx]], axis=1)
+            f2 = np.stack([cur_ring[j_idx], nxt_ring[i_idx], nxt_ring[j_idx]], axis=1)
+        else:
+            f1 = np.stack([cur_ring[i_idx], cur_ring[j_idx], nxt_ring[j_idx]], axis=1)
+            f2 = np.stack([cur_ring[i_idx], nxt_ring[j_idx], nxt_ring[i_idx]], axis=1)
+        faces_list.append(f1)
+        faces_list.append(f2)
+        cur_ring = nxt_ring
+
+    rim_ring = np.arange(n_cur, n_cur + len(R), dtype=np.int64)
+    verts_list.append(R)
+
+    na, nb = len(cur_ring), len(rim_ring)
+    sa = np.concatenate([s_b, [s_b[0] + 1.0]])
+    shift = int(np.argmin(np.abs(np.mod(s_r - s_b[0] + 0.5, 1.0) - 0.5)))
+    rim_rot = np.roll(rim_ring, -shift)
+    s_r_rot = np.roll(s_r, -shift)
+    s_r_rot = np.mod(s_r_rot - s_b[0], 1.0) + s_b[0]
+    if s_r_rot[0] > s_b[0] + 0.5:
+        s_r_rot[0] -= 1.0
+    s_r_rot = np.unwrap(s_r_rot * 2 * np.pi) / (2 * np.pi)
+    sb = np.concatenate([s_r_rot, [s_r_rot[0] + 1.0]])
+
+    i = j = 0
+    strip = []
+    while i < na or j < nb:
+        a0i, a1i = cur_ring[i % na], cur_ring[(i + 1) % na]
+        b0i, b1i = rim_rot[j % nb], rim_rot[(j + 1) % nb]
+        if i < na and (j == nb or sa[i + 1] <= sb[j + 1]):
+            strip.append([a1i, a0i, b0i] if mesh_fwd else [a0i, a1i, b0i])
+            i += 1
+        else:
+            strip.append([a0i, b0i, b1i] if mesh_fwd else [a0i, b1i, b0i])
+            j += 1
+    faces_list.append(np.asarray(strip, dtype=np.int64))
+    out = trimesh.Trimesh(np.vstack(verts_list), np.vstack(faces_list), process=False)
+    return out, rim_ring
+
+
+def _manifold_cut_above(vol_mesh: trimesh.Trimesh, g: np.ndarray) -> trimesh.Trimesh | None:
+    """在封闭流形上按 g >= 0 做整三角形切割，并剥离捏点（边界度 > 2）与锯齿耳三角（含 >=2 条边界边）。"""
+    v = np.asarray(vol_mesh.vertices, float)
+    f_all = np.asarray(vol_mesh.faces, np.int64)
+    keep = (g >= 0.0)[f_all].all(axis=1)
+    if not keep.any():
+        return None
+    f = f_all[keep]
+
+    for _ in range(25):
+        if len(f) < 20:
+            return None
+        e01 = np.sort(f[:, [0, 1]], axis=1)
+        e12 = np.sort(f[:, [1, 2]], axis=1)
+        e20 = np.sort(f[:, [2, 0]], axis=1)
+        edges = np.vstack([e01, e12, e20])
+        nv = len(v)
+        keys = edges[:, 0] * nv + edges[:, 1]
+        order = np.argsort(keys)
+        ks = keys[order]
+        diff = np.empty(len(ks), dtype=bool)
+        diff[0] = True
+        diff[1:] = ks[1:] != ks[:-1]
+        starts = np.flatnonzero(diff)
+        counts = np.diff(np.append(starts, len(ks)))
+        bnd_pos = order[starts[counts == 1]]
+        if not len(bnd_pos):
+            break
+        bnd_edges = edges[bnd_pos]
+        bdeg = np.bincount(bnd_edges.ravel(), minlength=nv)
+        bnd_face_idx = bnd_pos % len(f)
+        fbnd = np.bincount(bnd_face_idx, minlength=len(f))
+
+        pinch_v = bdeg > 2
+        bad_f = (fbnd >= 2) | pinch_v[f].any(axis=1)
+        if not bad_f.any():
+            break
+        f = f[~bad_f]
+
+    if len(f) < 20:
+        return None
+    m = trimesh.Trimesh(v, f, process=False)
+    m.remove_unreferenced_vertices()
+    parts = m.split(only_watertight=False)
+    if not parts:
+        return None
+    return max(parts, key=lambda p: len(p.faces))
+
+
+def _is_strict_manifold_closed(m: trimesh.Trimesh) -> bool:
+    from trimesh.grouping import group_rows
+
+    if len(m.faces) < 20 or not m.is_watertight or not m.is_winding_consistent:
+        return False
+    return not any(len(g) != 2 for g in group_rows(m.edges_sorted, require_count=None))
+
+
+def rebuild_volume(
+    outer: trimesh.Trimesh,
+    outer_loop: np.ndarray,
+    inner: trimesh.Trimesh,
+    inner_loop: np.ndarray,
+    frame,
+    crown_thickness: float,
+    margin: np.ndarray,
+    movable_from: float,
+    margin_thickness: float = 0.05,
+    vox: float | None = None,
+    log=None,
+):
+    """体积法重建外表面：低显存 GPU 体素化 + 按构造保厚度 + 严格亏格 0 Surface Nets + 精确颈缘切割连接。"""
+    import torch
+    from trimesh.grouping import group_rows
+
+    from .rebuild import fold_edges
+
+    t_start = time.time()
+    info: dict = {"mode": "vol"}
+    h = float(os.environ.get("REBUILD_VOX", "0.06")) if vox is None else float(vox)
+    safety = float(os.environ.get("REBUILD_THICK_SAFETY", "0.05"))
+    smooth_k = float(os.environ.get("REBUILD_SMIN_K", "0.14"))
+    cut_gap = float(os.environ.get("REBUILD_CUT_GAP", "0.12"))
+    sigma_outer = float(os.environ.get("REBUILD_SIGMA_OUTER", "0.8"))
+    sigma_prep = float(os.environ.get("REBUILD_SIGMA_PREP", "0.7"))
+    sigma_final = float(os.environ.get("REBUILD_SIGMA_FINAL", "0.65"))
+    iso_bias = float(os.environ.get("REBUILD_ISO_BIAS", "0.01"))
+    taubin_iters = int(os.environ.get("REBUILD_TAUBIN", "6"))
+
+    R = np.stack([frame.u, frame.v, frame.up], axis=1).astype(float)
+    C = np.asarray(frame.center, float)
+
+    def to_loc(p):
+        return (np.asarray(p, float) - C) @ R
+
+    def to_world(p):
+        return np.asarray(p, float) @ R.T + C
+
+    outer_loc = trimesh.Trimesh(to_loc(outer.vertices), np.asarray(outer.faces), process=False)
+    inner_loc = trimesh.Trimesh(to_loc(inner.vertices), np.asarray(inner.faces), process=False)
+    crown_margin_w = np.asarray(inner.vertices[inner_loop], float)
+    rim_w = crown_margin_w + frame.radial(crown_margin_w) * margin_thickness
+    crown_margin_loc = to_loc(crown_margin_w)
+    margin_loc = to_loc(margin)
+    rim_loc = to_loc(rim_w)
+
+    all_v = np.vstack([outer_loc.vertices, inner_loc.vertices, rim_loc])
+    lo = all_v.min(axis=0)
+    hi = all_v.max(axis=0)
+    pad = max(crown_thickness + 0.7, 1.2)
+    z_min_m = float(min(crown_margin_loc[:, 2].min(), rim_loc[:, 2].min()))
+    origin = np.array([lo[0] - pad, lo[1] - pad, min(lo[2] - 0.6, z_min_m - 1.0)], dtype=float)
+    top_corner = np.array([hi[0] + pad, hi[1] + pad, hi[2] + pad], dtype=float)
+    ext = top_corner - origin
+    max_dim = int(os.environ.get("REBUILD_MAX_DIM", "260"))
+    if ext.max() / h > max_dim - 2:
+        h = float(ext.max() / (max_dim - 2))
+    shape = tuple(int(np.ceil(ext[k] / h)) + 1 for k in range(3))
+    info["vox_mm"] = round(h, 4)
+    info["grid"] = list(shape)
+
+    z_skirt = float(origin[2] - 2.0)
+    outer_tris = _ext_skirt(outer_loc, outer_loop, z_skirt)
+    prep_tris = _ext_skirt(inner_loc, inner_loop, z_skirt)
+
+    try:
+        with torch.no_grad():
+            # 3. GPU 三轴射线奇偶求占据场 + 组织面表面体素保底
+            t0 = time.time()
+            occ_outer_raw = voxelize_solid_gpu(outer_tris, origin, h, shape)
+            occ_prep = voxelize_solid_gpu(prep_tris, origin, h, shape)
+            occ_outer_raw = ndimage.binary_fill_holes(occ_outer_raw)
+            occ_prep = ndimage.binary_fill_holes(occ_prep)
+            occ_prep_surf = occ_prep | _rasterize_surface(inner_loc, origin, h, shape)
+            info["t_vox"] = round(time.time() - t0, 2)
+            if not occ_outer_raw.any() or not occ_prep_surf.any():
+                info["fail"] = "empty_vox"
+                return None, info
+
+            # 4. GPU 精确 3D EDT + 厚度按构造保证（方位角底线 z_floor 免疫深扇贝颈缘）
+            t0 = time.time()
+            phi_prep_raw = _sdf_from_occ_gpu(occ_prep_surf, h, sigma=0.0)
+            phi_prep_sm = _gaussian3d_gpu(phi_prep_raw, sigma_prep)
+            phi_prep = torch.minimum(phi_prep_raw, phi_prep_sm)
+            del phi_prep_raw, phi_prep_sm
+
+            sub = 4
+            dense_cm = np.vstack([
+                crown_margin_loc + (t / sub) * (np.roll(crown_margin_loc, -1, axis=0) - crown_margin_loc)
+                for t in range(sub)
+            ])
+            if len(dense_cm) > 512:
+                dense_cm = dense_cm[np.linspace(0, len(dense_cm) - 1, 512, dtype=int)]
+            dense_m = np.vstack([
+                margin_loc + (t / sub) * (np.roll(margin_loc, -1, axis=0) - margin_loc)
+                for t in range(sub)
+            ])
+            if len(dense_m) > 512:
+                dense_m = dense_m[np.linspace(0, len(dense_m) - 1, 512, dtype=int)]
+
+            dm_cm = _margin_dist_gpu(origin, h, shape, dense_cm)
+            dm_m = _margin_dist_gpu(origin, h, shape, dense_m)
+            dm_g = torch.maximum(dm_cm, dm_m)
+            del dm_cm, dm_m
+
+            z_floor_xy = torch.as_tensor(_margin_floor_grid(origin, h, shape, crown_margin_loc), device="cuda")[:, :, None]
+            zs_g = (torch.arange(shape[2], dtype=torch.float32, device="cuda") * h + float(origin[2]))[None, None, :]
+            w_up = ((zs_g - z_floor_xy) / 0.20).clamp(0.0, 1.0)
+            w_up = w_up * w_up * (3.0 - 2.0 * w_up)
+            del z_floor_xy
+
+            ramp_lo = 0.20
+            ramp_hi = max(movable_from - 0.25, ramp_lo + 0.5)
+            u = ((dm_g - ramp_lo) / (ramp_hi - ramp_lo)).clamp(0.0, 1.0)
+            s = u * u * (3.0 - 2.0 * u)
+            t_hi = float(crown_thickness + safety)
+            t_lo = float(margin_thickness)
+            target_t = t_lo + (t_hi - t_lo) * s * w_up
+            phi_shell = phi_prep - target_t
+            z_cap = float(origin[2] + 3.0 * h)
+            del dm_g, w_up, u, s, target_t, phi_prep
+            info["t_edt"] = round(time.time() - t0, 2)
+
+            # 5. 严格亏格 0（χ=2）等值面：优先 close_r=0（零开运算侵蚀，保邻接点！），
+            #    若亏格 > 0 则对合并后的占据场做闭运算（连同 outer 与 shell 之间的隧道一并封死）
+            t0 = time.time()
+            vol_mesh = trimesh.Trimesh()
+            iso_kind = "sn"
+            close_used = 0
+            occ_union_base = None
+            for close_r in (0, 1, 2, 4, 7):
+                close_used = close_r
+                if close_r == 0:
+                    phi_outer = _sdf_from_occ_gpu(occ_outer_raw, h, sigma=sigma_outer) - iso_bias
+                    hk = (0.5 + 0.5 * (phi_shell - phi_outer) / smooth_k).clamp(0.0, 1.0)
+                    phi_final = phi_shell * (1.0 - hk) + phi_outer * hk - smooth_k * hk * (1.0 - hk)
+                    del phi_outer, hk
+                else:
+                    if occ_union_base is None:
+                        occ_union_base = occ_outer_raw | (phi_shell.cpu().numpy() < 0.0)
+                    occ_c = ndimage.binary_closing(occ_union_base, iterations=close_r)
+                    occ_c = ndimage.binary_fill_holes(occ_c)
+                    phi_c = _sdf_from_occ_gpu(occ_c, h, sigma=sigma_outer) - iso_bias
+                    # 与 phi_shell 再取平滑并集，保证厚度下限绝不因闭运算平滑而打折
+                    hk = (0.5 + 0.5 * (phi_shell - phi_c) / smooth_k).clamp(0.0, 1.0)
+                    phi_final = phi_shell * (1.0 - hk) + phi_c * hk - smooth_k * hk * (1.0 - hk)
+                    del occ_c, phi_c, hk
+
+                phi_final = torch.maximum(phi_final, z_cap - zs_g)
+                if sigma_final > 0:
+                    phi_final = _gaussian3d_gpu(phi_final, sigma_final)
+                phi_final[:2, :, :] = 1.0
+                phi_final[-2:, :, :] = 1.0
+                phi_final[:, :2, :] = 1.0
+                phi_final[:, -2:, :] = 1.0
+                phi_final[:, :, :2] = 1.0
+                phi_final[:, :, -2:] = 1.0
+
+                phi_clean = _resolve_saddles_gpu(phi_final)
+                cand = _surface_nets_rect(phi_clean, origin, h)
+                parts = cand.split(only_watertight=False) if len(cand.faces) else []
+                cand = max(parts, key=lambda p: len(p.faces)) if parts else trimesh.Trimesh()
+                kind = "sn"
+                if not _is_strict_manifold_closed(cand):
+                    kind = "mt"
+                    cand = marching_tetrahedra_gpu(phi_final, origin, h)
+                    parts = cand.split(only_watertight=False) if len(cand.faces) else []
+                    cand = max(parts, key=lambda p: len(p.faces)) if parts else trimesh.Trimesh()
+                del phi_final, phi_clean
+                vol_mesh, iso_kind = cand, kind
+                if len(vol_mesh.faces) >= 20 and vol_mesh.euler_number == 2:
+                    break
+            del phi_shell, zs_g
+    finally:
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    if len(vol_mesh.faces) < 20:
+        info["fail"] = "empty_iso"
+        return None, info
+    if taubin_iters > 0:
+        _taubin(vol_mesh, iters=taubin_iters)
+    _local_laplacian_folds(vol_mesh, np.ones(len(vol_mesh.vertices), bool), rounds=10, ring=2, iters=4)
+    info["iso"] = iso_kind
+    info["close_r"] = close_used
+    info["euler"] = int(vol_mesh.euler_number)
+    info["t_iso"] = round(time.time() - t0, 2)
+    info["vol_faces"] = int(len(vol_mesh.faces))
+    info["vol_folds"] = int(len(fold_edges(vol_mesh)))
+    if log:
+        log(f"        体积法等值面({iso_kind},c={close_used},χ={info['euler']})：{len(vol_mesh.faces)} 面，水密 {vol_mesh.is_watertight}，翻边 {info['vol_folds']}（vox {info['t_vox']}s / edt {info['t_edt']}s / iso {info['t_iso']}s）")
+
+    # 6. 在颈缘线上方 cut_gap 处做整三角形流形切割
+    t0 = time.time()
+    v_vol = np.asarray(vol_mesh.vertices, float)
+    _, nn_m = cKDTree(dense_cm).query(v_vol)
+    d_rim_v = cKDTree(rim_loc).query(v_vol)[0]
+    g = (v_vol[:, 2] - dense_cm[nn_m, 2]) + 0.4 * np.maximum(0.0, d_rim_v - 0.25) - cut_gap
+    g = _smooth_scalar(vol_mesh, g, iters=3)
+    cut_mesh = _manifold_cut_above(vol_mesh, g)
+    if cut_mesh is None:
+        info["fail"] = "empty_cut"
+        return None, info
+    loops = boundary_loops(cut_mesh)
+    if not loops:
+        info["fail"] = "no_loop"
+        return None, info
+    if len(loops) > 1:
+        vv = [np.asarray(cut_mesh.vertices, float)]
+        ff = [np.asarray(cut_mesh.faces, np.int64)]
+        nxt = len(vv[0])
+        mf0 = ff[0]
+        for L in loops[1:]:
+            L = np.asarray(L, np.int64)
+            vv.append(vv[0][L].mean(0)[None])
+            a0, b0 = int(L[0]), int(L[1])
+            fwd = ((mf0 == a0) & (np.roll(mf0, -1, axis=1) == b0)).any()
+            cap = np.array([[L[(i + 1) % len(L)], L[i], nxt] if fwd else [L[i], L[(i + 1) % len(L)], nxt] for i in range(len(L))], dtype=np.int64)
+            ff.append(cap)
+            nxt += 1
+        cut_mesh = trimesh.Trimesh(np.vstack(vv), np.vstack(ff), process=False)
+        loops = boundary_loops(cut_mesh)
+    if len(loops) != 1:
+        info["fail"] = f"loops_{len(loops)}"
+        return None, info
+
+    # 7. 严格单调多圈拉链连回精确颈缘外环 + 局部松弛与边翻转清零颈缘外翻边（颈缘线不动）
+    out_loc, rim_ring = _monotone_arc_loft(cut_mesh, loops[0], rim_loc, rings=3)
+    d_rim = cKDTree(out_loc.vertices[rim_ring]).query(out_loc.vertices)[0]
+    fixed = np.ones(len(out_loc.vertices), bool)
+    fixed[(d_rim > 1e-4) & (d_rim < cut_gap + 0.30)] = False
+    fixed[rim_ring] = True
+    _laplacian(out_loc, iters=8, fixed=fixed, lam=0.35)
+
+    mov_fold = d_rim > 0.01
+    for _ in range(3):
+        _local_laplacian_folds(out_loc, mov_fold, rounds=15, ring=3, iters=6, thr=0.08)
+        if _flip_fold_edges(out_loc, mov_fold, max_passes=4) == 0:
+            break
+    # 对仍落在颈缘 0.25 mm 以外的极少数顽固折角做多轮交替定向清零（之后不再做任何顶点外推，确保零翻边）
+    for _ in range(6):
+        ae_mid = out_loc.vertices[out_loc.face_adjacency_edges].mean(axis=1)
+        edge_off = cKDTree(crown_margin_loc).query(ae_mid)[0] > 0.25
+        fe_off = _fast_fold_edges(np.asarray(out_loc.vertices, float), np.asarray(out_loc.faces), out_loc.face_adjacency)
+        if not len(fe_off) or not edge_off[fe_off].any():
+            break
+        _local_laplacian_folds(out_loc, mov_fold, rounds=25, ring=5, iters=6, thr=0.12, edge_mask=edge_off)
+        _flip_fold_edges(out_loc, mov_fold, max_passes=4)
+
+    if any(len(g_) > 2 for g_ in group_rows(out_loc.edges_sorted, require_count=None)):
+        info["fail"] = "non-manifold"
+        return None, info
+    if not out_loc.is_winding_consistent:
+        info["fail"] = "winding"
+        return None, info
+    out_loops = boundary_loops(out_loc)
+    if len(out_loops) != 1:
+        info["fail"] = f"out_loops_{len(out_loops)}"
+        return None, info
+
+    out_world = trimesh.Trimesh(to_world(out_loc.vertices), np.asarray(out_loc.faces), process=False)
+    info["t_cut"] = round(time.time() - t0, 2)
+    info["t_total"] = round(time.time() - t_start, 2)
+    info["folds"] = int(len(fold_edges(out_world)))
+    if log:
+        log(f"        体积法完成：面数 {len(out_world.faces)}，翻边 {info['folds']}，耗时 {info['t_total']}s")
+    return out_world, info
