@@ -966,13 +966,14 @@ def rebuild_volume(
             del dm_g, w_up, u, s, target_t, phi_prep
             info["t_edt"] = round(time.time() - t0, 2)
 
-            # 5. 严格亏格 0（χ=2）等值面：优先 close_r=0（零开运算侵蚀，保邻接点！），
-            #    若亏格 > 0 则对合并后的占据场做闭运算（连同 outer 与 shell 之间的隧道一并封死）
+            # 5. 严格亏格 0（χ=2）且零翻边等值面：优先 close_r=0（零开运算侵蚀，保邻接点！），
+            #    若亏格 > 0 或存在 1 格盲缝折角（vol_folds > 0）则对合并占据场加大闭运算半径重提
             t0 = time.time()
             vol_mesh = trimesh.Trimesh()
             iso_kind = "sn"
             close_used = 0
             occ_union_base = None
+            best_cand = None
             for close_r in (0, 1, 2, 4, 7):
                 close_used = close_r
                 if close_r == 0:
@@ -986,7 +987,6 @@ def rebuild_volume(
                     occ_c = ndimage.binary_closing(occ_union_base, iterations=close_r)
                     occ_c = ndimage.binary_fill_holes(occ_c)
                     phi_c = _sdf_from_occ_gpu(occ_c, h, sigma=sigma_outer) - iso_bias
-                    # 与 phi_shell 再取平滑并集，保证厚度下限绝不因闭运算平滑而打折
                     hk = (0.5 + 0.5 * (phi_shell - phi_c) / smooth_k).clamp(0.0, 1.0)
                     phi_final = phi_shell * (1.0 - hk) + phi_c * hk - smooth_k * hk * (1.0 - hk)
                     del occ_c, phi_c, hk
@@ -1012,10 +1012,20 @@ def rebuild_volume(
                     parts = cand.split(only_watertight=False) if len(cand.faces) else []
                     cand = max(parts, key=lambda p: len(p.faces)) if parts else trimesh.Trimesh()
                 del phi_final, phi_clean
-                vol_mesh, iso_kind = cand, kind
-                if len(vol_mesh.faces) >= 20 and vol_mesh.euler_number == 2:
-                    break
+                if len(cand.faces) >= 20:
+                    if taubin_iters > 0:
+                        _taubin(cand, iters=taubin_iters)
+                    _local_laplacian_folds(cand, np.ones(len(cand.vertices), bool), rounds=10, ring=2, iters=4)
+                    nf = len(_fast_fold_edges(np.asarray(cand.vertices, float), np.asarray(cand.faces), cand.face_adjacency))
+                    eul = int(cand.euler_number)
+                    score = (0 if eul == 2 else 1, nf)
+                    if best_cand is None or score < best_cand[0]:
+                        best_cand = (score, cand, kind, close_r)
+                    if eul == 2 and nf == 0:
+                        break
             del phi_shell, zs_g
+            if best_cand is not None:
+                _, vol_mesh, iso_kind, close_used = best_cand
     finally:
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
@@ -1023,9 +1033,6 @@ def rebuild_volume(
     if len(vol_mesh.faces) < 20:
         info["fail"] = "empty_iso"
         return None, info
-    if taubin_iters > 0:
-        _taubin(vol_mesh, iters=taubin_iters)
-    _local_laplacian_folds(vol_mesh, np.ones(len(vol_mesh.vertices), bool), rounds=10, ring=2, iters=4)
     info["iso"] = iso_kind
     info["close_r"] = close_used
     info["euler"] = int(vol_mesh.euler_number)
@@ -1035,12 +1042,16 @@ def rebuild_volume(
     if log:
         log(f"        体积法等值面({iso_kind},c={close_used},χ={info['euler']})：{len(vol_mesh.faces)} 面，水密 {vol_mesh.is_watertight}，翻边 {info['vol_folds']}（vox {info['t_vox']}s / edt {info['t_edt']}s / iso {info['t_iso']}s）")
 
-    # 6. 在颈缘线上方 cut_gap 处做整三角形流形切割
+    # 6. 在颈缘线上方 cut_gap 处做整三角形流形切割（按同方位角 θ 插值颈缘高度，防止扇贝形颈缘跨面误切）
     t0 = time.time()
     v_vol = np.asarray(vol_mesh.vertices, float)
-    _, nn_m = cKDTree(dense_cm).query(v_vol)
+    th_cm = np.arctan2(crown_margin_loc[:, 1], crown_margin_loc[:, 0])
+    o_cm = np.argsort(th_cm)
+    th_ext = np.concatenate([th_cm[o_cm] - 2 * np.pi, th_cm[o_cm], th_cm[o_cm] + 2 * np.pi])
+    z_ext = np.tile(crown_margin_loc[o_cm, 2], 3)
+    z_cm_at_v = np.interp(np.arctan2(v_vol[:, 1], v_vol[:, 0]), th_ext, z_ext)
     d_rim_v = cKDTree(rim_loc).query(v_vol)[0]
-    g = (v_vol[:, 2] - dense_cm[nn_m, 2]) + 0.4 * np.maximum(0.0, d_rim_v - 0.25) - cut_gap
+    g = (v_vol[:, 2] - z_cm_at_v) + 0.4 * np.maximum(0.0, d_rim_v - 0.25) - cut_gap
     g = _smooth_scalar(vol_mesh, g, iters=3)
     cut_mesh = _manifold_cut_above(vol_mesh, g)
     if cut_mesh is None:

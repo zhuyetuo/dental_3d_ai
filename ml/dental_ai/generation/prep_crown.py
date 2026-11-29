@@ -677,7 +677,8 @@ def generate_prep_crown(
         if new_outer is not None:
             outer = new_outer
             outer_loop = boundary_loops(outer)[0]
-            dmarg = _distance_to_loop(outer.vertices, margin)
+            # 体积法里外表面底边与可打印检查均以实际颈缘 crown_margin（组织面边界）为准，far 保持同一口径
+            dmarg = _distance_to_loop(outer.vertices, crown_margin if rb_mode == "vol" else margin)
             far = dmarg > gap_taper + 0.5
             nfold("重建后")
         else:
