@@ -974,7 +974,7 @@ def rebuild_volume(
             close_used = 0
             occ_union_base = None
             best_cand = None
-            for close_r in (0, 1, 2, 4, 7):
+            for close_r, sf in ((0, sigma_final), (1, 0.85), (2, 1.05), (4, 1.25), (7, 1.5)):
                 close_used = close_r
                 if close_r == 0:
                     phi_outer = _sdf_from_occ_gpu(occ_outer_raw, h, sigma=sigma_outer) - iso_bias
@@ -992,8 +992,8 @@ def rebuild_volume(
                     del occ_c, phi_c, hk
 
                 phi_final = torch.maximum(phi_final, z_cap - zs_g)
-                if sigma_final > 0:
-                    phi_final = _gaussian3d_gpu(phi_final, sigma_final)
+                if sf > 0:
+                    phi_final = _gaussian3d_gpu(phi_final, sf)
                 phi_final[:2, :, :] = 1.0
                 phi_final[-2:, :, :] = 1.0
                 phi_final[:, :2, :] = 1.0
@@ -1080,8 +1080,10 @@ def rebuild_volume(
         info["fail"] = f"loops_{len(loops)}"
         return None, info
 
-    # 7. 严格单调多圈拉链连回精确颈缘外环 + 局部松弛与边翻转清零颈缘外翻边（颈缘线不动）
-    out_loc, rim_ring = _monotone_arc_loft(cut_mesh, loops[0], rim_loc, rings=3)
+    # 7. 按切口到颈缘实际距离自适应确定过渡圈数（避免出现 0.35 mm 长细条），严格单调拉链 + 清零翻边
+    d_b_rim = cKDTree(rim_loc).query(cut_mesh.vertices[loops[0]])[0]
+    n_rings = int(np.clip(np.ceil(float(np.percentile(d_b_rim, 95)) / 0.08), 3, 6))
+    out_loc, rim_ring = _monotone_arc_loft(cut_mesh, loops[0], rim_loc, rings=n_rings)
     d_rim = cKDTree(out_loc.vertices[rim_ring]).query(out_loc.vertices)[0]
     fixed = np.ones(len(out_loc.vertices), bool)
     fixed[(d_rim > 1e-4) & (d_rim < cut_gap + 0.30)] = False
