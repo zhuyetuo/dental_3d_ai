@@ -36,9 +36,14 @@ from .segmentation.remote import RemoteSegmenter
 
 
 def _prep_outer_generator(generator):
-    """预备体牙冠外表面：_prep_outer_generator_base 的生成器；设了 PREP_VOXEL_MODEL 时，上颌第一磨牙改用
-    “形状模型网格贴到体素模型的点上”（generation/voxel_crown.py，真实预备体测试集上比形状模型准）。"""
+    """预备体牙冠外表面：_prep_outer_generator_base 的生成器；设了 PREP_SDF_MODEL 时用端到端 3D SDF 模型；
+    设了 PREP_VOXEL_MODEL 时，上颌第一磨牙改用“形状模型网格贴到体素模型的点上”（generation/voxel_crown.py）。"""
     g = _prep_outer_generator_base(generator)
+    sdf = os.environ.get("PREP_SDF_MODEL")
+    if sdf and Path(sdf).is_file():
+        from .generation.sdf_crown import SdfCrownGenerator
+
+        return SdfCrownGenerator(g, sdf)
     vox = os.environ.get("PREP_VOXEL_MODEL")
     if not vox or not Path(vox).is_file():
         return g

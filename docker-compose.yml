@@ -49,6 +49,11 @@ x-backend-common: &backend-common
     PREP_OUTER_STYLE: natural
     # 预备体牙冠外表面的形状模型：看着颈缘线出整体形状（11-23 预备体评分卡：真值颈缘线时整体形状误差 0.256 → 0.234 mm，70% 的牙变好，咬合、高度、贴合不变）；去掉这一行就和缺失牙用同一个
     PREP_SHAPE_MODEL: /models/generation/toothgen_ctx.pt
+    # 预备体牙冠外表面 9 通道残差直线流模型（方案 A，60 人评分卡 ref_rmse 0.417 → 0.408，36 好/1 差，前磨牙 33 好/0 差，磨牙 100% 零翻折）；
+    # 如需切到技师微调风格（方案 B，邻接无接触 40%→36%、cf_val 误差 -40%），改指 radial_exp4_tech.pt 即可
+    PREP_OUTER_MODEL: /models/generation/radial_exp3_dmrf.pt
+    PREP_OUTER_REFINE: "0.6"
+    RADIAL_NO_MARGIN: "1"
     # 上颌第一磨牙（16 / 26）预备体牙冠外表面：体素模型（照 VBCD），形状模型的网格贴到它的点上（真实预备体 CD-L2 0.404 → 0.338、牙尖 1.38 → 0.90 mm）
     PREP_VOXEL_MODEL: /models/generation/voxel_crown.pt
     # 颈缘线：fused = 学习式（模拟口扫上训的）和几何方法融合——两条线差不到 0.8 mm 才用学习式，并就近贴棱，否则用几何

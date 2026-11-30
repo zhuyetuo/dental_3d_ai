@@ -3,7 +3,7 @@ import csv
 import sys
 
 for name in sys.argv[1:]:
-    rows = [r for r in csv.DictReader(open(f"/home/zyt/zyt/dental_3d_ai/runs/{name}/crowns.csv")) if r["kind"] == "auto" and not r["error"]]
+    rows = [r for r in csv.DictReader(open(f"/home/zyt/zyt/dental_3d_ai/runs/{name}/crowns.csv")) if r["kind"] == "auto" and not r.get("error")]
     rows.sort(key=lambda r: -float(r.get("outer_folds_off") or 0))
     print("==", name, "共", len(rows))
     for r in rows[:12]:

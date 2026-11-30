@@ -10,6 +10,8 @@
 
 from __future__ import annotations
 
+import os
+
 import argparse
 import json
 import os
@@ -289,7 +291,7 @@ def sample(model, cond, cls, steps: int = 50, generator=None, ant=None, clearanc
     import torch
 
     if getattr(model, "flow", False):
-        return flow_sample(model, cond, cls, steps, generator, ant, clearance, init, strength, keep_sigma, cls_ref, style_w, detail_gain, style_tmin)
+        return flow_sample(model, cond, cls, steps, generator, ant, clearance, init, strength, keep_sigma, cls_ref, style_w, detail_gain, style_tmin, base=base)
     ac = alphas(cond.device)
     s = res_scale(cond.device)
     to_y = (lambda x: (x - base) * s) if base is not None else (lambda x: x)
@@ -328,21 +330,24 @@ def sample(model, cond, cls, steps: int = 50, generator=None, ant=None, clearanc
 
 
 def flow_sample(model, cond, cls, steps=50, generator=None, ant=None, clearance=None, init=None, strength=1.0, keep_sigma=None,
-                cls_ref=None, style_w=1.0, detail_gain=1.0, style_tmin=0):
+                cls_ref=None, style_w=1.0, detail_gain=1.0, style_tmin=0, base=None):
     """Flow Matching 的欧拉积分：t 从 1（或 strength，从 init 加噪）走到 0。每一步先估出 x0，做低频锁 / 对颌限制，
     再按 x_t = (1−t)·x0 + t·ε 走到下一个 t（和 DDIM 同样的写法）。style_tmin 按 t×999 比较。"""
     import torch
 
+    s = res_scale(cond.device)
+    to_y = (lambda x: (x - base) * s) if base is not None else (lambda x: x)
+    to_x = (lambda y: base + y / s) if base is not None else (lambda y: y)
     y = torch.randn(len(cond), 2, SIZE, SIZE, device=cond.device, generator=generator)
     t_top = 1.0 if init is None else float(strength)
     n = max(2, int(round(steps * t_top)))
     ts = torch.linspace(t_top, 0.0, n + 1, device=cond.device)
     if init is not None:
-        y = (1 - t_top) * init + t_top * y
+        y = (1 - t_top) * to_y(init) + t_top * y
         if keep_sigma:
             init_mask = init[:, 1] > 0
             init_low = lowpass(init[:, 0], init_mask, keep_sigma)
-    x0 = y
+    x0 = to_x(y)
     for i in range(n):
         t, t_next = ts[i], ts[i + 1]
         tt = (t * 999).expand(len(y))
@@ -353,7 +358,7 @@ def flow_sample(model, cond, cls, steps=50, generator=None, ant=None, clearance=
                 u = u_r + style_w * (u_s - u_r)
             else:
                 u = model(y, cond, tt, cls).float()
-        x0 = (y - t * u).clamp(-1.2, 1.2)
+        x0 = to_x(y - t * u).clamp(-1.2, 1.2)
         if init is not None and keep_sigma:
             d = x0[:, 0]
             d = torch.where(init_mask, init_low + detail_gain * (d - lowpass(d, init_mask, keep_sigma)), d)
@@ -361,8 +366,9 @@ def flow_sample(model, cond, cls, steps=50, generator=None, ant=None, clearance=
         if ant is not None and clearance is not None:
             limit = torch.where(ant > 0, (ant - clearance) / TOOTH_SCALE - 1, torch.full_like(ant, 9.0))
             x0 = torch.stack([torch.minimum(x0[:, 0], limit), x0[:, 1]], dim=1)
-        eps = (y - (1 - t) * x0) / t.clamp(min=1e-4)
-        y = (1 - t_next) * x0 + t_next * eps
+        y0 = to_y(x0)
+        eps = (y - (1 - t) * y0) / t.clamp(min=1e-4)
+        y = (1 - t_next) * y0 + t_next * eps
     return x0
 
 
@@ -459,8 +465,8 @@ def train(data_dirs, val_dir, out: Path, epochs: int, batch: int, lr: float, ant
         val_lib = load_lib_dir([val_dir])
         print(json.dumps({"library_teeth": len(lib[0]), "library_val": 0 if val_lib is None else len(val_lib[0])}), flush=True)
     print(json.dumps({"train_teeth": len(tooth), "with_antagonist": int(has.sum()), "val_teeth": len(val[0]), "with_d": with_d}), flush=True)
-    assert not (margin and with_d), "--margin 暂时不和 --with-d 一起用"
-    model = build_unet(cond_ch=7 if (with_d or margin) else 5, n_classes=2 * DESIGN_OFFSET if library else 16).to(device)
+    cond_ch = 5 + (2 if margin else 0) + (2 if with_d else 0)
+    model = build_unet(cond_ch=cond_ch, n_classes=2 * DESIGN_OFFSET if library else 16).to(device)
     model.margin = margin
     if init:
         _load_init(model, init, device)
@@ -708,7 +714,7 @@ class RadialDiffusionGenerator:
             from .radial import splat
 
             md = np.zeros((SIZE, SIZE), np.float32)
-            if margin is not None and len(margin) >= 8:
+            if margin is not None and len(margin) >= 8 and os.environ.get("RADIAL_NO_MARGIN", "0") != "1":
                 from ..margin.detect import resample_loop
 
                 sign_m = np.array([-1.0, 1.0, 1.0]) if flip else np.ones(3)

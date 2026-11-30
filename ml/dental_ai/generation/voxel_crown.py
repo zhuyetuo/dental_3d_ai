@@ -990,12 +990,41 @@ class VoxelRefinedGenerator:
             Path(os.environ["VOXEL_DUMP"]).mkdir(parents=True, exist_ok=True)
             np.savez(Path(os.environ["VOXEL_DUMP"]) / f"{target.fdi}_{len(pp)}_{int(c[0] * 1000)}.npz", prep=pp, nb=nb, ant=ant, pts=p, c=c,
                      shape=to_data(tooth.crown.vertices))
-        verts, faces = fit_mesh(to_data(tooth.crown.vertices), np.asarray(tooth.crown.faces), [], p, self.iters, lap,
-                                subdivide=len(tooth.crown.vertices) < 5000)
         surface = os.environ.get("VOXEL_SURFACE", "poisson")
-        if surface == "poisson":  # 逐顶点贴点会带体素点的噪声（表面密密麻麻的小凹凸），投到泊松重建的光滑表面上
-            verts, faces, extra = occlusal_surface(verts, faces, p, pn, self.model_path.parent / "occl_library")
-            tooth.info.update(extra)
+        direct_ok = False
+        if os.environ.get("VOXEL_DIRECT", "0") == "1" and surface == "poisson":
+            from .poisson import poisson_mesh
+            pm = poisson_mesh(p, pn, 192, 1.0, 0.3)
+            comps = pm.split(only_watertight=False)
+            if comps:
+                pm = max(comps, key=lambda c: len(c.faces))
+            loops = _boundary_loops(pm)
+            if len(loops) > 1:
+                loops_sorted = sorted(loops, key=len, reverse=True)
+                small_holes = [lp for lp in loops_sorted[1:] if len(lp) <= 80]
+                if len(small_holes) == len(loops_sorted) - 1:
+                    pm = _fill_holes(pm, small_holes, pm)
+                    loops = _boundary_loops(pm)
+            if len(loops) == 1 and len(pm.faces) > 500:
+                verts, faces = np.asarray(pm.vertices, float), np.asarray(pm.faces)
+                lib_dir = self.model_path.parent / "occl_library"
+                if os.environ.get("OCCL_LIBRARY", "1") == "1" and (lib_dir / "keys.npz").exists():
+                    try:
+                        from .occl_library import borrow
+                        v1, extra = borrow(verts, faces, lib_dir)
+                        if isinstance(extra.get("occl_library"), int):
+                            verts = v1
+                        tooth.info.update(extra)
+                    except Exception as exc:  # noqa: BLE001
+                        tooth.info["occl_library_skipped"] = f"{type(exc).__name__}: {exc}"
+                tooth.info["voxel_direct"] = True
+                direct_ok = True
+        if not direct_ok:
+            verts, faces = fit_mesh(to_data(tooth.crown.vertices), np.asarray(tooth.crown.faces), [], p, self.iters, lap,
+                                    subdivide=len(tooth.crown.vertices) < 5000)
+            if surface == "poisson":  # 逐顶点贴点会带体素点的噪声（表面密密麻麻的小凹凸），投到泊松重建的光滑表面上
+                verts, faces, extra = occlusal_surface(verts, faces, p, pn, self.model_path.parent / "occl_library")
+                tooth.info.update(extra)
         crown = trimesh.Trimesh(verts @ np.linalg.inv(A), faces, process=False)
         if ((crown.triangles_center - crown.vertices.mean(axis=0)) * crown.face_normals).sum() < 0:
             crown.invert()

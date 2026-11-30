@@ -681,6 +681,48 @@ def generate_prep_crown(
             dmarg = _distance_to_loop(outer.vertices, crown_margin if rb_mode == "vol" else margin)
             far = dmarg > gap_taper + 0.5
             nfold("重建后")
+            if rb_mode == "vol" and os.environ.get("PREP_POST_CONTACT", "0") == "1" and neighbors:
+                def _off_folds(m):
+                    fn = m.face_normals
+                    adj = m.face_adjacency
+                    bad_e = (fn[adj[:, 0]] * fn[adj[:, 1]]).sum(1) < -0.5
+                    if not bad_e.any():
+                        return 0
+                    dm_e = dmarg[m.face_adjacency_edges[bad_e]].mean(1)
+                    return int((dm_e > 0.3).sum())
+
+                pr_w = max(ramp_w, 0.5)
+                px = np.clip((dmarg - (gap_taper + 0.5)) / pr_w, 0.0, 1.0)
+                post_ramp = px * px * (3 - 2 * px)
+                base_folds = _off_folds(outer)
+                new_contacts = {}
+                new_cwarn = []
+                for nfdi, nsurf in neighbors.items():
+                    v_prev = outer.vertices.copy()
+                    c_one, w_one = adjust_contacts(outer, {nfdi: nsurf}, prefs.contacts_distance, far, ramp=post_ramp, iterations=12)
+                    disp = outer.vertices - v_prev
+                    max_disp = float(np.linalg.norm(disp, axis=1).max()) if len(disp) else 0.0
+                    if max_disp > 0.35:
+                        outer.vertices = v_prev + disp * (0.35 / max_disp)
+                    ok = False
+                    for alpha in (1.0, 0.5):
+                        if alpha < 1.0:
+                            outer.vertices = v_prev + (outer.vertices - v_prev) * alpha
+                        f_now = _off_folds(outer)
+                        t_now = float(np.min(thick(outer.vertices[far])[0])) if far.any() else np.inf
+                        if f_now <= base_folds and t_now >= prefs.crown_thickness - 0.02:
+                            ok = True
+                            base_folds = f_now
+                            break
+                    if not ok:
+                        outer.vertices = v_prev
+                    else:
+                        new_contacts.update(c_one)
+                        new_cwarn += w_one
+                if new_contacts:
+                    contacts.update(new_contacts)
+                    contact_warnings = new_cwarn
+                nfold("重建后邻接")
         else:
             warnings.append(f"{fdi} 出口重建失败（{rebuild_info.get('fail')}），用原网格")
         after = thick(outer.vertices[far])[0] if far.any() else np.array([np.inf])

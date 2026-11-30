@@ -12,7 +12,7 @@ KEYS = ("ref_rmse", "ref_chamfer_l1", "ref_cusp_err", "ref_fossa_err", "off_side
 def load(name):
     out = {}
     for r in csv.DictReader(open(f"/home/zyt/zyt/dental_3d_ai/runs/{name}/crowns.csv")):
-        if r["kind"] == "auto" and not r["error"]:
+        if r["kind"] == "auto" and not r.get("error"):
             out[(r["patient"], r["fdi"])] = r
     return out
 
