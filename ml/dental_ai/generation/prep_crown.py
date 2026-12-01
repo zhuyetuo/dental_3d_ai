@@ -684,8 +684,10 @@ def generate_prep_crown(
             if new_outer is not None and cv:
                 # 邻接在体积法里重新做过：报告和警告按最终牙冠量到的为准（之前那次调整的“未达到目标”作废）
                 contacts = {int(k): v for k, v in cv.items()}
-                contact_warnings = [f"与 {k} 的邻接距离 {v:.2f} mm，未达到目标 {prefs.contacts_distance:.2f} mm"
-                                    for k, v in contacts.items() if v is not None and v <= 3.0 and abs(v - prefs.contacts_distance) > 0.1]
+                # 只报“有缝”：距离场里已保证接触区越过邻牙不超过 0.03 mm；量出来更深的压进在颈缘线上（颈缘由预备体定、
+                # 前磨牙牙颈部和邻牙挨得近，45 号示例 −0.49），不是邻接做错了，报出来会误导
+                contact_warnings = [f"与 {k} 的邻接有 {v:.2f} mm 的缝（目标 {prefs.contacts_distance:.2f} mm）"
+                                    for k, v in contacts.items() if v is not None and prefs.contacts_distance + 0.1 < v <= 3.0]
         elif rb_mode == "full":  # 方案 A：整面重建，颈缘靠拉链 / 切 + 吸
             new_outer, rebuild_info = rebuild_full(outer, outer_loop, frame.polar, np.asarray(frame.up, float), thick,
                                                    prefs.crown_thickness, margin, gap_taper + 0.5, log=lg)
