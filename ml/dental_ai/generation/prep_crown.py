@@ -101,6 +101,30 @@ def extract_die(mesh: trimesh.Trimesh, margin: np.ndarray, frame: _Frame) -> tri
     theta, _, h = frame.polar(local.vertices)
     margin_h = _margin_floor(margin, frame, theta)
     f = margin_field(xy, h, poly, inside_2d, margin_h)
+    import os
+
+    if os.environ.get("PREP_DIE", "geo") == "geo":
+        # 沿网格判断里外：粗选范围也不按投影多边形（倾斜的轴壁投影在多边形外、离颈缘线又超过 1.5 mm 时，上面那步就已经把它丢了），
+        # 改成离颈缘线中心的水平距离不超过颈缘线最大半径 + 2 mm
+        _, rm, _ = frame.polar(margin)
+        _, rv, _ = frame.polar(mesh.vertices)
+        keep_g = (above & (rv < rm.max() + 2.0))[mesh.faces].all(axis=1)
+        local_g = mesh.submesh([np.nonzero(keep_g)[0]], append=True, repair=False)
+        # 先试“断开跨过颈缘线的边”（wall=0）：颈缘线两侧的里外都由连通性定，零点按距离插值正好落在线上；
+        # 断边没断全（漏到外面）就退成“颈缘线附近 wall mm 当墙”并逐步加宽；都不行用原来的投影做法
+        gd = local_g.vertices - frame.center
+        gxy = np.stack([gd @ frame.u, gd @ frame.v], axis=1)
+        gth, _, gh = frame.polar(local_g.vertices)
+        f_hint = margin_field(gxy, gh, poly, _inside_polygon(gxy[:, 0], gxy[:, 1], poly), _margin_floor(margin, frame, gth))
+        fg = None
+        for wall, eps in ((0.0, 0.06), (0.0, 0.12), (0.0, 0.2), (0.35, 0.0), (0.6, 0.0), (1.0, 0.0)):
+            fg = _geodesic_margin_field(local_g, margin, frame, wall=wall, eps=eps, hint=f_hint)
+            if fg is not None:
+                if os.environ.get("PREP_DEBUG"):
+                    print(f"      切割：wall={wall} eps={eps}", flush=True)
+                break
+        if fg is not None:
+            local, f = local_g, fg
     cut, values = split_along_zero(local, f)
     inner = (values <= 0)[cut.faces].all(axis=1)
     if not inner.any():
@@ -110,6 +134,106 @@ def extract_die(mesh: trimesh.Trimesh, margin: np.ndarray, frame: _Frame) -> tri
     # 只留最大连通块，补上扫描本身的小洞（真实口扫上一颗预备体有几百个）。不补的话组织面有洞，
     # 牙冠不封闭；内外判断在洞附近也不可靠，最小厚度的迭代会把外表面越推越远
     return clean_crown(die)
+
+
+def _geodesic_margin_field(local: trimesh.Trimesh, margin: np.ndarray, frame: _Frame, wall: float = 0.35, eps: float = 0.06,
+                           hint: np.ndarray | None = None):
+    """沿网格本身判断“颈缘线以内”：颈缘线附近 wall mm 当作墙，从最高点沿网格连通扩出去的部分就是以内；
+    值 = 到颈缘线的距离（以内为负）。和投影方向无关。原来的做法把颈缘线投到水平面上、按多边形判断里外，
+    预备体轴壁一倾斜，一侧轴壁的投影就落到多边形外面被整片切掉（CrownFusion 10514：颈缘线在 y −3.2 … −0.3，
+    切出来的预备体边界在 −0.1 … 2.8，牙冠短了最多 4 mm）。墙没合拢（扩出去的部分太大）或太小时返回 None，用原来的做法。"""
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
+
+    v = np.asarray(local.vertices)
+    d = _distance_to_loop(v, margin)
+    free = d >= wall
+    if free.sum() < 20:
+        return None
+    e = local.edges_unique
+    ok = free[e[:, 0]] & free[e[:, 1]]
+    if wall <= 0.0:  # 不设墙：只断开跨过颈缘线的边（边到颈缘折线的距离 < eps）
+        ok &= ~_edges_crossing_loop(v, e, margin, d, eps=eps)
+    n = len(v)
+    g = coo_matrix((np.ones(int(ok.sum())), (e[ok, 0], e[ok, 1])), shape=(n, n))
+    _, lab = connected_components(g, directed=False)
+    hgt = (v - frame.center) @ frame.up
+    cand = np.flatnonzero(free)
+    # 起点：投影落在颈缘线多边形里的最高点（一定在预备体顶上；整体最高点可能是邻牙牙尖）
+    poly = np.stack([(margin - frame.center) @ frame.u, (margin - frame.center) @ frame.v], axis=1)
+    dv = v - frame.center
+    in_poly = _inside_polygon(dv @ frame.u, dv @ frame.v, poly)
+    seeds = np.flatnonzero(free & in_poly)
+    if not len(seeds):
+        return None
+    seed = seeds[np.argmax(hgt[seeds])]
+    inside = lab == lab[seed]
+    inside &= free
+    if wall <= 0.0 and hint is not None:
+        # 断边后被孤立出来的小块（颈缘线正好在肩台外缘直角处时，肩台边上一小圈点会和主体断开）：
+        # 连通性说不清它们在哪侧，用投影做法的场定（颈缘线紧邻处它是准的）
+        size = np.bincount(lab)
+        small = size[lab] < max(20, 0.01 * len(v))
+        inside[small] = hint[small] < 0
+    # 墙里的点：看离它最近的非墙点在哪一侧
+    wall_idx = np.flatnonzero(~free)
+    if len(wall_idx):
+        nn = cKDTree(v[cand]).query(v[wall_idx])[1]
+        inside[wall_idx] = inside[cand[nn]]
+    frac_in = inside.sum() / n
+    # 颈缘线以下的部分（牙龈 / 根面）离颈缘线 wall 以外的点应当在另一个连通块里；以内的比例太小说明墙把预备体本身切碎了
+    if frac_in < 0.1:
+        return None
+    # 漏了：以内的部分碰到了粗选范围的外边界（离颈缘线明显超过墙宽）。CrownFusion 10534 / 10541 / 10543 漏到牙龈，
+    # 切出来的预备体边界离颈缘线 4 mm，牙冠底部摊成一个大盘
+    ef = local.edges_sorted
+    from trimesh.grouping import group_rows
+
+    bnd = np.unique(ef[group_rows(ef, require_count=1)])
+    # 只看粗选范围最外一圈（半径接近上限、或高度接近下限）；扫描小洞的边缘也是开放边界，不算
+    _, rm_, hm_ = frame.polar(margin)
+    _, rb_, hb_ = frame.polar(v[bnd]) if len(bnd) else (None, np.zeros(0), np.zeros(0))
+    bnd = bnd[(rb_ > rm_.max() + 1.5) | (hb_ < hm_.min() - 0.5)]
+    if len(bnd):
+        leak = inside[bnd] & (d[bnd] > wall + 0.3)
+        if leak.sum() > max(3, 0.01 * len(bnd)):
+            return None
+    return np.where(inside, -d, d)
+
+
+def _edges_crossing_loop(v: np.ndarray, e: np.ndarray, loop: np.ndarray, d: np.ndarray, eps: float = 0.06) -> np.ndarray:
+    """网格边里跨过闭合折线 loop 的（线段间最近距离 < eps）。只查离折线不远的边，每条边只和最近的 6 段折线比。"""
+    a = np.asarray(loop, float)
+    b = np.roll(a, -1, axis=0)
+    elen = np.linalg.norm(v[e[:, 0]] - v[e[:, 1]], axis=1)
+    cand = np.flatnonzero(np.minimum(d[e[:, 0]], d[e[:, 1]]) < elen + eps)
+    out = np.zeros(len(e), bool)
+    if not len(cand):
+        return out
+    p0, p1 = v[e[cand, 0]], v[e[cand, 1]]
+    _, nn = cKDTree((a + b) / 2).query((p0 + p1) / 2, k=min(6, len(a)))
+    nn = np.atleast_2d(nn).reshape(len(cand), -1)
+    best = np.full(len(cand), np.inf)
+    for j in range(nn.shape[1]):
+        best = np.minimum(best, _segment_distance(p0, p1, a[nn[:, j]], b[nn[:, j]]))
+    out[cand] = best < eps
+    return out
+
+
+def _segment_distance(p0, p1, q0, q1) -> np.ndarray:
+    """逐对线段 [p0, p1] 和 [q0, q1] 的最近距离（Ericson，Real-Time Collision Detection 5.1.9）。"""
+    d1, d2, r = p1 - p0, q1 - q0, p0 - q0
+    a = (d1 * d1).sum(1)
+    e = (d2 * d2).sum(1)
+    f = (d2 * r).sum(1)
+    c = (d1 * r).sum(1)
+    b = (d1 * d2).sum(1)
+    den = np.maximum(a * e - b * b, 1e-12)
+    s = np.clip((b * f - c * e) / den, 0.0, 1.0)
+    t = (b * s + f) / np.maximum(e, 1e-12)
+    s = np.where(t < 0, np.clip(-c / np.maximum(a, 1e-12), 0, 1), np.where(t > 1, np.clip((b - c) / np.maximum(a, 1e-12), 0, 1), s))
+    t = np.clip(t, 0.0, 1.0)
+    return np.linalg.norm((p0 + d1 * s[:, None]) - (q0 + d2 * t[:, None]), axis=1)
 
 
 def _margin_floor(margin: np.ndarray, frame: _Frame, theta: np.ndarray, bins: int = 72, window: int = 3) -> np.ndarray:
@@ -189,6 +313,101 @@ def make_intaglio(
             verts = verts + frame.radial(verts) * push[:, None]
             shift_max = float(push.max())
     return verts, shift_max
+
+
+def _surface_profile(outer: trimesh.Trimesh, frame: _Frame, thetas: np.ndarray, heights: np.ndarray) -> np.ndarray:
+    """外表面在 (方位角, 高度) 网格上的半径：从牙轴水平向外打射线，取最外的交点；打不到为 nan。"""
+    T, H = np.meshgrid(thetas, heights, indexing="ij")
+    d = np.cos(T.ravel())[:, None] * frame.u + np.sin(T.ravel())[:, None] * frame.v
+    o = frame.center + H.ravel()[:, None] * frame.up
+    loc, ray, _ = outer.ray.intersects_location(o, d, multiple_hits=True)
+    r = np.full(len(o), np.nan)
+    if len(ray):
+        rr = ((loc - o[ray]) * d[ray]).sum(1)
+        good = rr > 0
+        best = np.full(len(o), -np.inf)
+        np.maximum.at(best, ray[good], rr[good])
+        r = np.where(np.isfinite(best), best, np.nan)
+    return r.reshape(T.shape)
+
+
+def _morph_outer_slide(outer: trimesh.Trimesh, loop: np.ndarray, margin: np.ndarray, frame: _Frame, thickness: float, band: float = 2.5) -> None:
+    """贴颈缘，不改上面的牙面形状（PREP_MORPH=slide）。
+
+    旧做法（_morph_outer）把底边以上 band 内的点按高度拉伸到颈缘线：生成的外表面底边一般比颈缘线高 0.4–1.3 mm，
+    拉伸把上面较宽处的半径整体搬下来，颈部 0.5–4 mm 一整段比技师牙冠鼓 0.2–0.3 mm（真实病例颊侧轮廓 0.135 → 0.25 mm）。
+    这里顶点高度照旧重新分布，但半径取“原外表面在新高度处的半径”（顶点沿原表面滑动，形状不变）；
+    只有底边到颈缘线之间（再往上留一段让斜率接上）用三次 Hermite 从颈缘线外 thickness 过渡到原表面，上端切线和原表面一致。"""
+    import os
+
+    theta_b, r_b, h_b = frame.polar(outer.vertices[loop])
+    order = np.argsort(theta_b)
+    tb = np.concatenate([theta_b[order] - 2 * np.pi, theta_b[order], theta_b[order] + 2 * np.pi])
+
+    def at(values: np.ndarray, theta: np.ndarray) -> np.ndarray:
+        return np.interp(theta, tb, np.tile(values[order], 3))
+
+    target = _interp_loop(margin, frame, theta_b)
+    _, r_t, h_t = frame.polar(target)
+    r_t = r_t + thickness
+    band = max(band, float((h_t - h_b).max()) + 1.5)
+
+    old = np.asarray(outer.vertices, float).copy()
+    theta, r, h = frame.polar(old)
+    hb, rb, ht, rt = at(h_b, theta), at(r_b, theta), at(h_t, theta), at(r_t, theta)
+    s = np.clip((h - hb) / band, 0.0, 1.0)
+    new_h = np.where(s < 1.0, ht + s * (hb + band - ht), h)
+
+    # 原表面的半径剖面 r(θ, h)
+    nth = int(os.environ.get("PREP_SLIDE_NTH", "256"))
+    th_grid = np.linspace(-np.pi, np.pi, nth, endpoint=False)
+    h_lo = float(min(h_b.min(), h_t.min())) - 0.2
+    h_hi = float((h_b + band).max()) + 0.2
+    h_grid = np.arange(h_lo, h_hi + 0.05, 0.08)
+    prof = _surface_profile(outer, frame, th_grid, h_grid)
+    # 每个方位从下往上第一个有值的高度 = 该方位的原表面底边；底边以下的空位不填
+    th_c = np.r_[th_grid - 2 * np.pi, th_grid, th_grid + 2 * np.pi]
+    prof3 = np.vstack([prof, prof, prof])
+
+    def sample(t, hh):
+        i = np.clip(np.searchsorted(th_c, t) - 1, 0, len(th_c) - 2)
+        a = (t - th_c[i]) / (th_c[i + 1] - th_c[i])
+        jf = (hh - h_grid[0]) / (h_grid[1] - h_grid[0])
+        j = np.clip(np.floor(jf).astype(int), 0, len(h_grid) - 2)
+        b = np.clip(jf - j, 0, 1)
+        q = [prof3[i, j], prof3[i + 1, j], prof3[i, j + 1], prof3[i + 1, j + 1]]
+        w = [(1 - a) * (1 - b), a * (1 - b), (1 - a) * b, a * b]
+        num = sum(np.where(np.isnan(qq), 0, qq) * ww for qq, ww in zip(q, w))
+        den = sum(np.where(np.isnan(qq), 0, ww) for qq, ww in zip(q, w))
+        return np.where(den > 0.3, num / np.maximum(den, 1e-9), np.nan)
+
+    # 过渡带上端 hu：底边（或颈缘，取高的）以上 lift；底边和颈缘半径差大时再加高，让过渡斜率不陡于 ~45°
+    lift = float(os.environ.get("PREP_SLIDE_LIFT", "0.6"))
+    hu = np.maximum(hb, ht) + lift + np.clip(np.abs(rb - rt) - np.maximum(hb - ht, 0.0), 0.0, 1.5)
+    hu = np.minimum(hu, hb + band - 0.2)
+    ru = sample(theta, hu)
+    dr = (sample(theta, hu + 0.25) - sample(theta, hu - 0.25)) / 0.5  # 原表面在 hu 处的 dr/dh
+    ru = np.where(np.isnan(ru), r + (rt - rb), ru)
+    dr = np.where(np.isnan(dr), 0.0, np.clip(dr, -3.0, 3.0))
+    L = np.maximum(hu - ht, 0.3)
+    x = np.clip((new_h - ht) / L, 0.0, 1.0)
+    h00, h01, h11 = 2 * x**3 - 3 * x**2 + 1, -2 * x**3 + 3 * x**2, x**3 - x**2
+    slope0 = (ru - rt) / L  # 颈缘端用弦斜率（不额外鼓 / 凹）
+    h10 = x**3 - 2 * x**2 + x
+    r_blend = h00 * rt + h01 * ru + h10 * slope0 * L + h11 * dr * L
+    r_surf = sample(theta, new_h)
+    in_blend = new_h < hu
+    new_r = np.where(in_blend, r_blend, np.where(np.isnan(r_surf), r, r_surf))
+    new_r = np.where(s >= 1.0, r, new_r)
+    d = np.stack([np.cos(theta), np.sin(theta)], axis=1)
+    new = frame.center + (new_r * d[:, 0])[:, None] * frame.u + (new_r * d[:, 1])[:, None] * frame.v + new_h[:, None] * frame.up
+    new[loop] = target + frame.radial(target) * thickness
+    disp = new - old
+    fixed = np.zeros(len(old), bool)
+    fixed[loop] = True
+    disp = _smooth_field(outer, disp, fixed | (s >= 1.0), iters=int(os.environ.get("PREP_SLIDE_SMOOTH", "8")))
+    outer.vertices = old + disp
+    outer.vertices[loop] = new[loop]
 
 
 def _morph_outer(outer: trimesh.Trimesh, loop: np.ndarray, margin: np.ndarray, frame: _Frame, thickness: float, band: float = 2.5) -> None:
@@ -530,8 +749,15 @@ def generate_prep_crown(
     if len(outer_loops) != 1:
         raise ValueError(f"外表面应只有一个开放边界，实际 {len(outer_loops)} 个")
     outer_loop = outer_loops[0]
-    _morph_outer(outer, outer_loop, crown_margin, frame, margin_thickness)
     import os
+
+    # 真实病例 30 例（完整流程、只比技师边缘以上）：slide 比 stretch 轮廓好 10 / 差 3、剖面好 12 / 差 2，但中位只好 0.003 mm；
+    # 而 slide 在牙面上折出大量翻折（10531：重建前 >90° 尖棱 846 处、离颈缘 2–3 mm 几百处；stretch 186 处、几乎都在颈缘线上），
+    # 体积重建清不干净（可打印 97% vs 100%）。默认仍用 stretch
+    if os.environ.get("PREP_MORPH", "stretch") == "slide":
+        _morph_outer_slide(outer, outer_loop, crown_margin, frame, margin_thickness)
+    else:
+        _morph_outer(outer, outer_loop, crown_margin, frame, margin_thickness)
 
     # 侧面加厚（下 / 中 / 上，mm）：评分卡偶数号病人量到侧面比原牙瘦 0.13 / 0.20 / 0.23 mm，补回这么多；
     # 奇数号病人验证：瘦 0.17 / 0.20 / 0.25 → 0.07 / 0.09 / 0.16 mm，外形 RMSE 0.459 → 0.435
@@ -650,9 +876,13 @@ def generate_prep_crown(
     nfold("补厚3")
     # 最后再贴一次邻接、之后不再平滑：上面的局部 Taubin 会把接触凸点抹掉一点（11-28 起邻接单测差 0.02–0.05 mm 过不了）。
     # 多数是往外贴；个别要往回缩时可能薄一点，后面的最薄检查会报出来。有显卡时体积法还会在距离场里再做一次邻接
-    import torch as _torch0
+    try:
+        import torch as _torch0
+        _cuda0 = _torch0.cuda.is_available()
+    except ImportError:
+        _cuda0 = False
 
-    if os.environ.get("PREP_FINAL_CONTACT", "0" if _torch0.cuda.is_available() else "1") == "1":
+    if os.environ.get("PREP_FINAL_CONTACT", "0" if _cuda0 else "1") == "1":
         contacts, contact_warnings = adjust_contacts(outer, neighbors, prefs.contacts_distance, far, ramp=contact_ramp, iterations=24)
         nfold("邻接3")
     if antagonist is not None:  # 邻接、补厚度都可能又顶到对颌：最后再磨一遍（只磨不抬），和缺失牙流程一样
