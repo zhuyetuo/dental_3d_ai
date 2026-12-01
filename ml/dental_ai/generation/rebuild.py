@@ -65,6 +65,8 @@ def winding_number(points: np.ndarray, tris: np.ndarray, chunk: int = 512, devic
     """广义绕数（立体角之和 / 4π，Van Oosterom 公式），GPU 上暴力算。封闭网格内部 ≈ ±1，外部 ≈ 0；网格有小洞、小褶也稳。"""
     import torch
 
+    if device == "cuda" and not torch.cuda.is_available():
+        device = "cpu"
     T = torch.as_tensor(np.asarray(tris), dtype=torch.float32, device=device)  # (M,3,3)
     P = torch.as_tensor(np.asarray(points), dtype=torch.float32, device=device)
     out = torch.empty(len(P), device=device)

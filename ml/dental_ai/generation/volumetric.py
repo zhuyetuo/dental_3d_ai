@@ -19,6 +19,12 @@ import os
 import time
 
 import numpy as np
+
+def _resolve_device(device: str = "cuda") -> str:
+    import torch
+    if device == "cuda" and not torch.cuda.is_available():
+        return "cpu"
+    return device
 import trimesh
 from scipy import ndimage
 from scipy.spatial import cKDTree
@@ -66,7 +72,7 @@ def _ray_parity_axis(tris_g, shape, ax: int, device: str = "cuda", chunk_pairs: 
     ib1 = torch.floor(tb.max(dim=1).values).long().clamp(-1, Nb - 1)
     valid = (det.abs() > 1e-12) & (ia1 >= ia0) & (ib1 >= ib0)
     if not valid.any():
-        return torch.zeros(shape, dtype=torch.bool, device=device)
+        return torch.zeros(shape, dtype=torch.bool, device=_resolve_device(device))
 
     ta, tb, tc = ta[valid], tb[valid], tc[valid]
     ia0, ia1, ib0, ib1 = ia0[valid], ia1[valid], ib0[valid], ib1[valid]
@@ -74,7 +80,7 @@ def _ray_parity_axis(tris_g, shape, ax: int, device: str = "cuda", chunk_pairs: 
     nb = ib1 - ib0 + 1
     cnt = na * nb
 
-    hits = torch.zeros(Na * Nb * Nc, dtype=torch.int32, device=device)
+    hits = torch.zeros(Na * Nb * Nc, dtype=torch.int32, device=_resolve_device(device))
     cum = torch.cumsum(cnt, dim=0)
     n_tris = len(cnt)
     s = 0
@@ -86,9 +92,9 @@ def _ray_parity_axis(tris_g, shape, ax: int, device: str = "cuda", chunk_pairs: 
 
         c_sub = cnt[s:e]
         total = int(c_sub.sum().item())
-        t_id = torch.repeat_interleave(torch.arange(s, e, device=device), c_sub)
+        t_id = torch.repeat_interleave(torch.arange(s, e, device=_resolve_device(device)), c_sub)
         starts = torch.cumsum(c_sub, dim=0) - c_sub
-        local = torch.arange(total, device=device) - starts[t_id - s]
+        local = torch.arange(total, device=_resolve_device(device)) - starts[t_id - s]
         ia = ia0[t_id] + local // nb[t_id]
         ib = ib0[t_id] + local % nb[t_id]
 
@@ -111,7 +117,7 @@ def _ray_parity_axis(tris_g, shape, ax: int, device: str = "cuda", chunk_pairs: 
             if pos.any():
                 kmax = torch.floor(hit_c[pos]).long().clamp(max=Nc - 1)
                 flat = (ia_i[pos] * Nb + ib_i[pos]) * Nc + kmax
-                hits.index_add_(0, flat, torch.ones(len(flat), dtype=torch.int32, device=device))
+                hits.index_add_(0, flat, torch.ones(len(flat), dtype=torch.int32, device=_resolve_device(device)))
         s = e
 
     hits = hits.view(Na, Nb, Nc)
@@ -128,12 +134,13 @@ def voxelize_solid_gpu(tris: np.ndarray, origin: np.ndarray, h: float, shape: tu
     """三轴（X/Y/Z）多数投票射线奇偶体素化，返回 bool numpy 数组 (Nx, Ny, Nz)。"""
     import torch
 
-    T = torch.as_tensor(np.ascontiguousarray(tris, dtype=np.float64), device=device)
-    O = torch.as_tensor(np.ascontiguousarray(origin, dtype=np.float64), device=device)
+    device = _resolve_device(device)
+    T = torch.as_tensor(np.ascontiguousarray(tris, dtype=np.float64), device=_resolve_device(device))
+    O = torch.as_tensor(np.ascontiguousarray(origin, dtype=np.float64), device=_resolve_device(device))
     G = (T - O) / float(h)
-    votes = torch.zeros(shape, dtype=torch.int8, device=device)
+    votes = torch.zeros(shape, dtype=torch.int8, device=_resolve_device(device))
     for ax in (0, 1, 2):
-        votes += _ray_parity_axis(G, shape, ax, device=device).to(torch.int8)
+        votes += _ray_parity_axis(G, shape, ax, device=_resolve_device(device)).to(torch.int8)
     return (votes >= 2).cpu().numpy()
 
 
@@ -172,8 +179,8 @@ def _edt3d_gpu(mask_bool, device: str = "cuda"):
     """GPU 精确可分离 3D 欧氏距离变换（对 True 位置算到最近 False 位置的距离，单位：格）。"""
     import torch
 
-    m = torch.as_tensor(mask_bool, dtype=torch.bool, device=device)
-    D = torch.where(m, torch.full(m.shape, 1e9, dtype=torch.float32, device=device), torch.zeros(m.shape, dtype=torch.float32, device=device))
+    m = torch.as_tensor(mask_bool, dtype=torch.bool, device=_resolve_device(device))
+    D = torch.where(m, torch.full(m.shape, 1e9, dtype=torch.float32, device=_resolve_device(device)), torch.zeros(m.shape, dtype=torch.float32, device=_resolve_device(device)))
     D = _edt1d_gpu(D, 0)
     D = _edt1d_gpu(D, 1)
     D = _edt1d_gpu(D, 2)
@@ -205,9 +212,9 @@ def _sdf_from_occ_gpu(occ: np.ndarray, h: float, sigma: float = 0.7, device: str
     """GPU 二值占据场 → 有符号距离场（内部 < 0，外部 > 0，单位 mm），返回 GPU float32 张量。"""
     import torch
 
-    m = torch.as_tensor(occ, dtype=torch.bool, device=device)
-    d_out = _edt3d_gpu(~m, device=device)
-    d_in = _edt3d_gpu(m, device=device)
+    m = torch.as_tensor(occ, dtype=torch.bool, device=_resolve_device(device))
+    d_out = _edt3d_gpu(~m, device=_resolve_device(device))
+    d_in = _edt3d_gpu(m, device=_resolve_device(device))
     phi = torch.where(m, -(d_in - 0.5), d_out - 0.5) * float(h)
     del m, d_out, d_in
     if sigma > 0:
@@ -220,16 +227,16 @@ def _margin_dist_gpu(origin: np.ndarray, h: float, shape: tuple[int, int, int], 
     import torch
 
     Nx, Ny, Nz = shape
-    M = torch.as_tensor(margin_pts, dtype=torch.float32, device=device)
-    xs = torch.arange(Nx, dtype=torch.float32, device=device) * h + float(origin[0])
-    ys = torch.arange(Ny, dtype=torch.float32, device=device) * h + float(origin[1])
-    zs = torch.arange(Nz, dtype=torch.float32, device=device) * h + float(origin[2])
+    M = torch.as_tensor(margin_pts, dtype=torch.float32, device=_resolve_device(device))
+    xs = torch.arange(Nx, dtype=torch.float32, device=_resolve_device(device)) * h + float(origin[0])
+    ys = torch.arange(Ny, dtype=torch.float32, device=_resolve_device(device)) * h + float(origin[1])
+    zs = torch.arange(Nz, dtype=torch.float32, device=_resolve_device(device)) * h + float(origin[2])
     gx, gy = torch.meshgrid(xs, ys, indexing="ij")
     xy = torch.stack([gx.reshape(-1), gy.reshape(-1)], dim=1)
     d2_xy = ((xy[:, None, :] - M[None, :, :2]) ** 2).sum(dim=-1)
     mz = M[:, 2]
 
-    d_out = torch.empty((Nx * Ny, Nz), dtype=torch.float32, device=device)
+    d_out = torch.empty((Nx * Ny, Nz), dtype=torch.float32, device=_resolve_device(device))
     step = 8
     for k0 in range(0, Nz, step):
         k1 = min(k0 + step, Nz)
@@ -404,20 +411,20 @@ def marching_tetrahedra_gpu(phi, origin: np.ndarray, h: float, device: str = "cu
     """GPU Marching Tetrahedra（Kuhn 6-tet 剖分）：严格封闭流形兜底（低显存稀疏激活）。"""
     import torch
 
-    S = torch.as_tensor(phi, dtype=torch.float32, device=device)
+    S = torch.as_tensor(phi, dtype=torch.float32, device=_resolve_device(device))
     S = torch.where(S.abs() < 1e-5, torch.where(S >= 0, torch.full_like(S, 1e-5), torch.full_like(S, -1e-5)), S)
     Nx, Ny, Nz = S.shape
     Cx, Cy, Cz = Nx - 1, Ny - 1, Nz - 1
     corners = [(a, b, c) for a in (0, 1) for b in (0, 1) for c in (0, 1)]
-    c_off = torch.tensor(corners, dtype=torch.long, device=device)
+    c_off = torch.tensor(corners, dtype=torch.long, device=_resolve_device(device))
     TETS = torch.tensor(
         [[0, 4, 6, 7], [0, 2, 3, 7], [0, 1, 5, 7],
          [0, 4, 7, 5], [0, 1, 7, 3], [0, 2, 7, 6]],
-        dtype=torch.long, device=device,
+        dtype=torch.long, device=_resolve_device(device),
     )
     neg = S < 0
-    any_neg = torch.zeros((Cx, Cy, Cz), dtype=torch.bool, device=device)
-    any_pos = torch.zeros((Cx, Cy, Cz), dtype=torch.bool, device=device)
+    any_neg = torch.zeros((Cx, Cy, Cz), dtype=torch.bool, device=_resolve_device(device))
+    any_pos = torch.zeros((Cx, Cy, Cz), dtype=torch.bool, device=_resolve_device(device))
     for a, b, c in corners:
         cn = neg[a:a + Cx, b:b + Cy, c:c + Cz]
         any_neg |= cn
@@ -437,14 +444,14 @@ def marching_tetrahedra_gpu(phi, origin: np.ndarray, h: float, device: str = "cu
     t_neg = tet_val < 0
     n_neg = t_neg.sum(dim=1)
     mask1, mask3, mask2 = (n_neg == 1), (n_neg == 3), (n_neg == 2)
-    EVEN_1 = torch.tensor([[0, 1, 2, 3], [1, 0, 3, 2], [2, 0, 1, 3], [3, 0, 2, 1]], dtype=torch.long, device=device)
+    EVEN_1 = torch.tensor([[0, 1, 2, 3], [1, 0, 3, 2], [2, 0, 1, 3], [3, 0, 2, 1]], dtype=torch.long, device=_resolve_device(device))
     EVEN_2 = {(0, 1): [0, 1, 2, 3], (0, 2): [0, 2, 3, 1], (0, 3): [0, 3, 1, 2],
               (1, 2): [1, 2, 0, 3], (1, 3): [1, 3, 2, 0], (2, 3): [2, 3, 0, 1]}
 
     tri_u_list, tri_v_list, tri_pu_list, tri_pv_list, tri_su_list, tri_sv_list = [], [], [], [], [], []
 
     def _emit_tri(f_src, p_src, s_src, e_a, e_b):
-        idx = torch.arange(len(f_src), device=device)[:, None]
+        idx = torch.arange(len(f_src), device=_resolve_device(device))[:, None]
         tri_u_list.append(f_src[idx, e_a])
         tri_v_list.append(f_src[idx, e_b])
         tri_pu_list.append(p_src[idx, e_a])
@@ -463,9 +470,9 @@ def marching_tetrahedra_gpu(phi, origin: np.ndarray, h: float, device: str = "cu
     if mask2.any():
         f2, p2, s2, neg2 = tet_flat[mask2], tet_pts[mask2], tet_val[mask2], t_neg[mask2]
         code = neg2[:, 0].long() + neg2[:, 1].long() * 2 + neg2[:, 2].long() * 4 + neg2[:, 3].long() * 8
-        lut = torch.zeros((16, 4), dtype=torch.long, device=device)
+        lut = torch.zeros((16, 4), dtype=torch.long, device=_resolve_device(device))
         for (i, j), prm in EVEN_2.items():
-            lut[(1 << i) | (1 << j)] = torch.tensor(prm, dtype=torch.long, device=device)
+            lut[(1 << i) | (1 << j)] = torch.tensor(prm, dtype=torch.long, device=_resolve_device(device))
         perm = lut[code]
         _emit_tri(f2, p2, s2, perm[:, [0, 0, 1]], perm[:, [2, 3, 3]])
         _emit_tri(f2, p2, s2, perm[:, [0, 1, 1]], perm[:, [2, 3, 2]])
@@ -483,8 +490,8 @@ def marching_tetrahedra_gpu(phi, origin: np.ndarray, h: float, device: str = "cu
     stride = int(Nx * Ny * Nz)
     keys = emin.reshape(-1) * stride + emax.reshape(-1)
     uniq_keys, inv = torch.unique(keys, return_inverse=True)
-    first = torch.empty(len(uniq_keys), dtype=torch.long, device=device)
-    first.scatter_(0, inv, torch.arange(len(inv), device=device))
+    first = torch.empty(len(uniq_keys), dtype=torch.long, device=_resolve_device(device))
+    first.scatter_(0, inv, torch.arange(len(inv), device=_resolve_device(device)))
 
     pu_f = pu.reshape(-1, 3)[first].float()
     pv_f = pv.reshape(-1, 3)[first].float()
@@ -948,8 +955,8 @@ def rebuild_volume(
             dm_g = torch.maximum(dm_cm, dm_m)
             del dm_cm, dm_m
 
-            z_floor_xy = torch.as_tensor(_margin_floor_grid(origin, h, shape, crown_margin_loc), device="cuda")[:, :, None]
-            zs_g = (torch.arange(shape[2], dtype=torch.float32, device="cuda") * h + float(origin[2]))[None, None, :]
+            z_floor_xy = torch.as_tensor(_margin_floor_grid(origin, h, shape, crown_margin_loc), device=_resolve_device("cuda"))[:, :, None]
+            zs_g = (torch.arange(shape[2], dtype=torch.float32, device=_resolve_device("cuda")) * h + float(origin[2]))[None, None, :]
             w_up = ((zs_g - z_floor_xy) / 0.20).clamp(0.0, 1.0)
             w_up = w_up * w_up * (3.0 - 2.0 * w_up)
             del z_floor_xy
@@ -1028,7 +1035,7 @@ def rebuild_volume(
                 _, vol_mesh, iso_kind, close_used = best_cand
     finally:
         if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+            if torch.cuda.is_available(): torch.cuda.empty_cache()
 
     if len(vol_mesh.faces) < 20:
         info["fail"] = "empty_iso"
