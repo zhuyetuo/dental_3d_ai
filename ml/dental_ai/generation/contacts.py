@@ -146,11 +146,11 @@ def adjust_contacts(
             # 否则在 10 mm 宽的磨牙上用 2 mm 只把邻面正中掏凹、颊舌两角原地不动，留下两片突出尖耳。
             rel = crown.vertices[idx] - contact
             s = rel @ toward
-            L = max(3.5 if retract else 2.0, (2.5 if retract else 2.0) * abs(delta))
+            L = max(2.5 if retract else 2.0, 2.0 * abs(delta))
             a = np.clip(1.0 + s / L, 0.0, 1.0)
             a = a * a * (3 - 2 * a)
             q2 = (rel ** 2).sum(axis=1) - s ** 2
-            sl = float(os.environ.get("CONTACT_LATERAL_BACK", "6.0")) if retract else float(os.environ.get("CONTACT_LATERAL", "2.0"))
+            sl = float(os.environ.get("CONTACT_LATERAL_BACK", "2.8")) if retract else float(os.environ.get("CONTACT_LATERAL", "2.0"))
             return a * np.exp(-q2 / (2 * sl * sl)) * rw
         # 原来的：接触点上 σ = 1 mm 的高斯鼓包（CONTACT_MODE=gauss）
         return np.exp(-((crown.vertices[idx] - contact) ** 2).sum(axis=1) / (2 * sigma2)) * rw
@@ -178,6 +178,8 @@ def adjust_contacts(
             delta = d_min - target
             if abs(delta) <= tolerance:
                 break
+            if rw[k] < 0.5:
+                break
             contact = crown.vertices[idx[k]]
             toward = -normals[k]  # 邻牙法向朝外，朝向邻牙就是反方向
             w = weights(contact, toward, delta, retract=(delta < 0))
@@ -199,7 +201,7 @@ def adjust_contacts(
                     break
                 back = dep[j] - guard_to
                 w = weights(crown.vertices[idx[j]], check.axis, back, retract=True)
-                if w[j] < 0.1:  # 这个点挨着不动的颈缘带，缩不动
+                if w[j] < 0.5:  # 这个点挨着不动的颈缘带，缩不动（不能反复猛推咬合面）
                     break
                 crown.vertices[idx] = crown.vertices[idx] - (w * back)[:, None] * check.axis
         result[fdi] = round(d_min, 3) if np.isfinite(d_min) else None
