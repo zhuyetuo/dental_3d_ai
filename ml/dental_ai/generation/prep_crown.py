@@ -215,7 +215,12 @@ def _morph_outer(outer: trimesh.Trimesh, loop: np.ndarray, margin: np.ndarray, f
     hb, rb, ht, rt = at(h_b, theta), at(r_b, theta), at(h_t, theta), at(r_t, theta)
     s = np.clip((h - hb) / band, 0.0, 1.0)  # 0 = 底边，1 = 不受影响
     new_h = np.where(s < 1.0, ht + s * (hb + band - ht), h)
-    new_r = r + (1.0 - s) * (rt - rb)
+    # 径向收口只在颈缘线以上 r_band（默认 1.5 mm）的穿龈轮廓带内完成，不再把整个 4–5 mm 牙冠高度的邻面往里吸凹
+    import os
+    r_band = float(os.environ.get("PREP_MORPH_RBAND", "1.5"))
+    sr = np.clip((new_h - ht) / max(r_band, 0.3), 0.0, 1.0)
+    wr = (1.0 - sr) ** 2 * (1.0 + 2.0 * sr)  # smoothstep: 颈缘 1 → r_band 处平滑归 0
+    new_r = r + wr * (rt - rb)
     d = np.stack([np.cos(theta), np.sin(theta)], axis=1)
     new = (
         frame.center

@@ -138,18 +138,19 @@ def adjust_contacts(
     sigma2 = (radius / 2) ** 2
     stretch = os.environ.get("CONTACT_MODE", "stretch") == "stretch"
 
-    def weights(contact, toward, delta):
+    def weights(contact, toward, delta, retract: bool = False):
         if stretch:
             # 整个邻面一侧沿接触方向“拉长”：沿 toward 的坐标 s（接触点为 0，往牙冠里为负）上从 −L 到 0 平滑升到 1，
             # 位移随 s 单调，任何一条沿 toward 的线上顶点顺序不变 → 不会翻折。横向（颊舌、咬合龈向）按宽高斯衰减。
-            # 原来在接触点放一个 σ = 1 mm 的高斯鼓包：接触点常在边缘嵴角上，拉 1–1.4 mm 拉出一片薄翼（46 号邻面角翻边）
+            # 回缩（retract=True，即穿入邻牙往回退）时必须用更宽的横向半径（默认 6 mm）：
+            # 否则在 10 mm 宽的磨牙上用 2 mm 只把邻面正中掏凹、颊舌两角原地不动，留下两片突出尖耳。
             rel = crown.vertices[idx] - contact
             s = rel @ toward
-            L = max(2.0, 2.0 * abs(delta))
+            L = max(3.5 if retract else 2.0, (2.5 if retract else 2.0) * abs(delta))
             a = np.clip(1.0 + s / L, 0.0, 1.0)
             a = a * a * (3 - 2 * a)
             q2 = (rel ** 2).sum(axis=1) - s ** 2
-            sl = float(os.environ.get("CONTACT_LATERAL", "2.0"))
+            sl = float(os.environ.get("CONTACT_LATERAL_BACK", "6.0")) if retract else float(os.environ.get("CONTACT_LATERAL", "2.0"))
             return a * np.exp(-q2 / (2 * sl * sl)) * rw
         # 原来的：接触点上 σ = 1 mm 的高斯鼓包（CONTACT_MODE=gauss）
         return np.exp(-((crown.vertices[idx] - contact) ** 2).sum(axis=1) / (2 * sigma2)) * rw
@@ -179,7 +180,7 @@ def adjust_contacts(
                 break
             contact = crown.vertices[idx[k]]
             toward = -normals[k]  # 邻牙法向朝外，朝向邻牙就是反方向
-            w = weights(contact, toward, delta)
+            w = weights(contact, toward, delta, retract=(delta < 0))
             if os.environ.get("CONTACT_PUSH", "fixed") == "normal":  # 试过：邻接压进邻牙 0.26 mm、翻折更多，默认不用
                 # 每个顶点沿自己的法向挪（只取朝邻牙方向的分量）：相当于局部偏移曲面。整片沿同一个方向推，
                 # 在邻面和咬合面交界的弯处会把网格挤皱（网页上 46 号邻面角上的皱褶）
@@ -197,7 +198,7 @@ def adjust_contacts(
                 if not dep[j] > guard:
                     break
                 back = dep[j] - guard_to
-                w = weights(crown.vertices[idx[j]], check.axis, back)
+                w = weights(crown.vertices[idx[j]], check.axis, back, retract=True)
                 if w[j] < 0.1:  # 这个点挨着不动的颈缘带，缩不动
                     break
                 crown.vertices[idx] = crown.vertices[idx] - (w * back)[:, None] * check.axis
