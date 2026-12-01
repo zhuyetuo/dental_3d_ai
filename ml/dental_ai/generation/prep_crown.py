@@ -663,8 +663,12 @@ def generate_prep_crown(
     # 出口统一重建（见 rebuild.py）：前面每一步都在就地拉网格，难免折出翻边 / 薄翼；这里从最终外表面采点、在点上保证最小厚度、
     # 泊松重建、颈缘带缝回，输出的外表面天然没有翻折。还没调好（厚度量法在预备体尖角处不可靠，见 docs/HANDOFF.md），默认关，PREP_REBUILD=1 打开
     rebuild_info: dict = {}
-    import torch as _torch
-    rb_mode = os.environ.get("PREP_REBUILD", "vol" if _torch.cuda.is_available() else "0")
+    try:
+        import torch as _torch
+        _has_cuda = _torch.cuda.is_available()
+    except ImportError:
+        _has_cuda = False
+    rb_mode = os.environ.get("PREP_REBUILD", "vol" if _has_cuda else "0")
     if rb_mode in ("1", "full", "vol"):
         from .rebuild import make_thickness, rebuild_full, rebuild_outer
 
