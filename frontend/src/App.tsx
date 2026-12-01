@@ -39,6 +39,7 @@ export function App() {
   const [section, setSection] = useState<number | null>(null);
   const [showTags, setShowTags] = useState(true);
   const [isolate, setIsolate] = useState(false);
+  const [showGenerated, setShowGenerated] = useState(true);
   /** 第 2 步里勾选的、要生成的缺失牙 */
   const [pick, setPick] = useState<Set<number>>(new Set());
   /** 正在提交“生成 / 重新分割”：按钮立刻给反馈，网络慢时也不会重复点 */
@@ -509,6 +510,18 @@ export function App() {
                 {report.generated.length > 0 && (
                   <>
                     <label className="inline">
+                      <input
+                        type="checkbox"
+                        checked={!showGenerated}
+                        onChange={(e) => {
+                          const hide = e.target.checked;
+                          setShowGenerated(!hide);
+                          if (hide) setIsolate(false);
+                        }}
+                      />
+                      隐藏生成牙冠（查看原始口扫 / 预备体）
+                    </label>
+                    <label className="inline">
                       <input type="checkbox" checked={showTags} onChange={(e) => setShowTags(e.target.checked)} />
                       显示“生成 牙号”标签
                     </label>
@@ -655,7 +668,7 @@ export function App() {
             onSaveMargins={saveMargins}
             onSetPrepared={setPrepared}
             onSaveTransform={saveTransform}
-            generatedUrls={generatedUrls}
+            generatedUrls={showGenerated ? generatedUrls : []}
             cervicalLines={cervical}
             showCervical={showCervical}
             antagonistUrl={current.files.antagonist ? api.fileUrl(current.id, current.files.antagonist) : undefined}
