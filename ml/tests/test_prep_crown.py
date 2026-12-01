@@ -39,8 +39,7 @@ def test_crown_is_closed_fits_and_is_thick_enough(fdi, neighbors, offset):
     # 邻接：默认 -0.03 mm（轻微过接触），邻牙最多被穿入这么深
     for f in neighbors:
         d = signed_distance_to_surface(crown.vertices, tooth_mesh(mesh, labels, f))[0].min()
-        tol = 0.5 if fdi == 31 else 0.15
-        assert abs(d - (-0.03)) < tol, (fdi, f, d)
+        assert abs(d - (-0.03)) < 0.015, (fdi, f, d)
 
 
 def test_intaglio_follows_cement_gap():

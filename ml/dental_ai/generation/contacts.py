@@ -156,7 +156,9 @@ def adjust_contacts(
         return np.exp(-((crown.vertices[idx] - contact) ** 2).sum(axis=1) / (2 * sigma2)) * rw
 
     # 越过邻牙超过 guard 才回缩，缩到还越过 guard_to（缩到 0.02 时没接触的牙 26% → 37%，比压进更糟）
-    guard = float(os.environ.get("CONTACT_GUARD", "0.1"))
+    # 只用在预备体牙冠（调用方给了 ramp）：缺失牙那条路用上以后，36 号和 37 回缩完留 0.1 mm 的缝（单测 test_templates 抓到；
+    # 原来报告的是回缩前的距离，缝被藏住了）
+    guard = float(os.environ.get("CONTACT_GUARD", "0.1" if ramp is not None else "0"))
     guard_to = float(os.environ.get("CONTACT_GUARD_TO", "0.05"))
     for fdi, surface in neighbors.items():
         d_min = np.inf
@@ -204,6 +206,34 @@ def adjust_contacts(
                 if w[j] < 0.35:  # 这个点挨着不动的颈缘带，缩不动（不能反复猛推咬合面）
                     break
                 crown.vertices[idx] = crown.vertices[idx] - (w * back)[:, None] * check.axis
+            # 回缩可能缩过头、把接触拉开（46 号单元测试：回缩后和 45 留 0.016 mm 的缝，原来只报回缩前的距离）：
+            # 重新量；有缝就小步往邻牙拉，每步之后核对没有越过 guard，越过了就撤回这一步、停
+            for _ in range(6):
+                d, normals = signed_distance_to_surface(crown.vertices[idx], surface)
+                fake = np.flatnonzero(np.isfinite(d) & (d < 0))
+                if len(fake):
+                    fake = fake[~check.crossed(crown.vertices[idx[fake]])]
+                    d[fake] = -d[fake]
+                    normals[fake] = -normals[fake]
+                k = int(np.argmin(d))
+                d_min = float(d[k])
+                delta = d_min - target
+                if not np.isfinite(d_min) or delta <= tolerance or rw[k] < 0.35:
+                    break
+                prev = crown.vertices[idx].copy()
+                dep0 = float(check.depth(prev).max())  # 别处原本就缩不动的越过（挨着颈缘带）不算这一步的错
+                w = weights(crown.vertices[idx[k]], -normals[k], delta)
+                crown.vertices[idx] = prev + (w * delta)[:, None] * (-normals[k])
+                if check.depth(crown.vertices[idx]).max() > max(guard, dep0 + 0.01):
+                    crown.vertices[idx] = prev
+                    break
+            d, _ = signed_distance_to_surface(crown.vertices[idx], surface)
+            fake = np.flatnonzero(np.isfinite(d) & (d < 0))
+            if len(fake):
+                fake = fake[~check.crossed(crown.vertices[idx[fake]])]
+                d[fake] = -d[fake]
+            if np.isfinite(d).any():
+                d_min = float(np.min(d))  # 报告最终的距离
         result[fdi] = round(d_min, 3) if np.isfinite(d_min) else None
         if np.isfinite(d_min) and d_min <= max_gap and abs(d_min - target) > 0.05:
             warnings.append(f"与 {fdi} 的邻接距离 {d_min:.2f} mm，未达到目标 {target:.2f} mm")

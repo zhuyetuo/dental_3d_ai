@@ -848,6 +848,90 @@ def _is_strict_manifold_closed(m: trimesh.Trimesh) -> bool:
     return not any(len(g) != 2 for g in group_rows(m.edges_sorted, require_count=None))
 
 
+class _ContactField:
+    """体积法里的邻接：沿“牙冠 → 邻牙”的水平方向逐条线（垂直平面上 cell mm 一格）比较——牙冠占据在这条线上最靠邻牙的位置 far(格)
+    和邻牙朝牙冠一侧表面的位置 near(格)，缝 = near − far（和评分卡 crown_quality.proximal 同一口径）。
+    grow：在缝最小的那条线附近把距离场整侧往邻牙拉（权重沿接触方向单调、横向高斯衰减，和 contacts.py 的“整侧拉长”一样）；
+    clip：越过邻牙表面 pen mm 以上的体素一律判为外面。都在提取表面之前做，提出来的仍是流形、没有翻边。"""
+
+    def __init__(self, nb_loc_pts: np.ndarray, crown_loc_pts: np.ndarray, origin, h, shape, gate, cell: float = 0.25, device: str = "cuda"):
+        import torch
+
+        dev = _resolve_device(device)
+        self.dev = dev
+        # 方向和评分卡 crown_quality.proximal 完全一致：牙冠上部（最高处往下 4.5 mm）的中心 → 邻牙中心，水平投影。
+        # 用整个牙冠中心时方向偏几度，斜着贴的接触面按评分卡量会差几百微米（45 号示例对 44：场里 0.03、评分卡 −0.44）
+        zc = crown_loc_pts[:, 2]
+        crown_loc_pts = crown_loc_pts[zc >= np.percentile(zc, 98) - 4.5]
+        ax = nb_loc_pts.mean(0) - crown_loc_pts.mean(0)
+        ax[2] = 0.0
+        ax /= max(np.linalg.norm(ax), 1e-9)
+        self.ax = ax
+        self.bx = np.array([-ax[1], ax[0], 0.0])
+        self.cell = cell
+        s_c = crown_loc_pts @ ax
+        self.med = float(np.median(s_c))
+        s_n = nb_loc_pts @ ax
+        keep = s_n > self.med
+        b_n, z_n = nb_loc_pts[keep] @ self.bx, nb_loc_pts[keep, 2]
+        self.b0 = float(min(b_n.min(), (crown_loc_pts @ self.bx).min())) - 1.0
+        self.z0 = float(min(z_n.min(), crown_loc_pts[:, 2].min())) - 1.0
+        nb_b = int((max(b_n.max(), (crown_loc_pts @ self.bx).max()) - self.b0) / cell) + 3
+        nb_z = int((max(z_n.max(), crown_loc_pts[:, 2].max()) - self.z0) / cell) + 3
+        self.nb_shape = (nb_b, nb_z)
+        near = np.full(nb_b * nb_z, np.inf, np.float32)
+        ib = ((b_n - self.b0) / cell).astype(int)
+        iz = ((z_n - self.z0) / cell).astype(int)
+        np.minimum.at(near, ib * nb_z + iz, s_n[keep].astype(np.float32))
+        self.near = torch.as_tensor(near, device=dev)
+        xs = torch.arange(shape[0], device=dev, dtype=torch.float32) * h + float(origin[0])
+        ys = torch.arange(shape[1], device=dev, dtype=torch.float32) * h + float(origin[1])
+        zs = torch.arange(shape[2], device=dev, dtype=torch.float32) * h + float(origin[2])
+        X, Y, Z = torch.meshgrid(xs, ys, zs, indexing="ij")
+        self.s = X * float(ax[0]) + Y * float(ax[1])
+        self.b = X * float(self.bx[0]) + Y * float(self.bx[1])
+        self.z = Z
+        del X, Y
+        ibv = ((self.b - self.b0) / cell).floor().long().clamp(0, nb_b - 1)
+        izv = ((self.z - self.z0) / cell).floor().long().clamp(0, nb_z - 1)
+        self.idx = ibv * nb_z + izv
+        # 限制越过时用周围 3×3 格里最近的邻牙位置（保守）：邻牙面和比较方向接近平行时，换一种格子切法（评分卡）量到的 near 能差零点几毫米
+        near_dil = ndimage.minimum_filter(near.reshape(nb_b, nb_z), size=3, mode="nearest").ravel()
+        self.near_v = torch.as_tensor(near_dil, device=dev)[self.idx]
+        self.gate = gate  # 颈缘线以上一定高度才算邻接区（不在牙龈高度上拉）
+        self.beyond = self.s > self.med
+
+    def gap(self, phi):
+        """返回 (最小缝, 那条线的格号, 那条线上牙冠的 far)。"""
+        import torch
+
+        inside = (phi < 0) & self.gate & self.beyond
+        far = torch.full((self.near.numel(),), -float("inf"), device=self.dev)
+        far.scatter_reduce_(0, self.idx[inside], self.s[inside], reduce="amax")
+        g = self.near - far
+        g = torch.where(torch.isfinite(g), g, torch.full_like(g, float("inf")))
+        k = int(torch.argmin(g))
+        return float(g[k]), k, float(far[k])
+
+    def grow(self, phi, k: int, far_k: float, amount: float, lateral: float = 2.0):
+        nb_z = self.nb_shape[1]
+        bk = self.b0 + (k // nb_z + 0.5) * self.cell
+        zk = self.z0 + (k % nb_z + 0.5) * self.cell
+        L = max(2.0, 2.0 * abs(amount))
+        a = ((self.s - far_k) / L + 1.0).clamp(0.0, 1.0)
+        a = a * a * (3.0 - 2.0 * a)
+        q2 = (self.b - bk) ** 2 + (self.z - zk) ** 2
+        w = a * (-q2 / (2.0 * lateral * lateral)).exp() * self.gate.float()
+        return phi - w * amount
+
+    def clip(self, phi, pen: float):
+        import torch
+
+        lim = self.s - (self.near_v + pen)
+        ok = torch.isfinite(self.near_v) & self.beyond
+        return torch.where(ok, torch.maximum(phi, lim), phi)
+
+
 def rebuild_volume(
     outer: trimesh.Trimesh,
     outer_loop: np.ndarray,
@@ -860,6 +944,8 @@ def rebuild_volume(
     margin_thickness: float = 0.05,
     vox: float | None = None,
     log=None,
+    neighbors: dict | None = None,
+    contact_target: float = -0.03,
 ):
     """体积法重建外表面：低显存 GPU 体素化 + 按构造保厚度 + 严格亏格 0 Surface Nets + 精确颈缘切割连接。"""
     import torch
@@ -959,6 +1045,8 @@ def rebuild_volume(
             zs_g = (torch.arange(shape[2], dtype=torch.float32, device=_resolve_device("cuda")) * h + float(origin[2]))[None, None, :]
             w_up = ((zs_g - z_floor_xy) / 0.20).clamp(0.0, 1.0)
             w_up = w_up * w_up * (3.0 - 2.0 * w_up)
+            # 邻接只在颈缘线以上 contact_floor mm 起作用（牙龈高度上不拉）
+            contact_gate = (zs_g - z_floor_xy) > float(os.environ.get("REBUILD_CONTACT_FLOOR", "0.8"))
             del z_floor_xy
 
             ramp_lo = 0.20
@@ -969,6 +1057,15 @@ def rebuild_volume(
             t_lo = float(margin_thickness)
             target_t = t_lo + (t_hi - t_lo) * s * w_up
             phi_shell = phi_prep - target_t
+            # 邻接（体积法里做）：每颗邻牙一个逐线比较的场；REBUILD_CONTACT=0 关
+            cfields = {}
+            if neighbors and os.environ.get("REBUILD_CONTACT", "1") == "1":
+                crown_pts = np.asarray(outer_loc.vertices, float)
+                for nfdi, nb in neighbors.items():
+                    if nb is None or not len(nb.faces):
+                        continue
+                    nb_pts = to_loc(np.asarray(trimesh.sample.sample_surface(nb, 20000, seed=0)[0]))
+                    cfields[nfdi] = _ContactField(nb_pts, crown_pts, origin, h, shape, contact_gate.expand(shape))
             z_cap = float(origin[2] + 3.0 * h)
             del dm_g, w_up, u, s, target_t, phi_prep
             info["t_edt"] = round(time.time() - t0, 2)
@@ -998,9 +1095,28 @@ def rebuild_volume(
                     phi_final = phi_shell * (1.0 - hk) + phi_c * hk - smooth_k * hk * (1.0 - hk)
                     del occ_c, phi_c, hk
 
+                # 邻接：拉到邻牙（多拉 over mm 抵消后面的平滑），再把越过邻牙的部分切掉
+                over = float(os.environ.get("REBUILD_CONTACT_OVER", "0.08"))
+                pen = -float(contact_target)
+                for nfdi, cf in cfields.items():
+                    for _ in range(4):
+                        g0, k0, far0 = cf.gap(phi_final)
+                        if not np.isfinite(g0) or g0 > 3.0:
+                            break
+                        amt = g0 + pen + over
+                        if amt <= 0.02:
+                            break
+                        phi_final = cf.grow(phi_final, k0, far0, amt)
                 phi_final = torch.maximum(phi_final, z_cap - zs_g)
                 if sf > 0:
                     phi_final = _gaussian3d_gpu(phi_final, sf)
+                cgrid = {}
+                for nfdi, cf in cfields.items():
+                    phi_final = cf.clip(phi_final, pen)
+                    inside = (phi_final < 0) & cf.beyond & torch.isfinite(cf.near_v)
+                    mpen = float((cf.s - cf.near_v)[inside].max()) if bool(inside.any()) else float("nan")
+                    cgrid[str(nfdi)] = (round(cf.gap(phi_final)[0], 3), round(mpen, 3))
+                info["contact_grid"] = cgrid
                 phi_final[:2, :, :] = 1.0
                 phi_final[-2:, :, :] = 1.0
                 phi_final[:, :2, :] = 1.0
@@ -1031,6 +1147,7 @@ def rebuild_volume(
                     if eul == 2 and nf == 0:
                         break
             del phi_shell, zs_g
+            cfields.clear()
             if best_cand is not None:
                 _, vol_mesh, iso_kind, close_used = best_cand
     finally:
@@ -1046,6 +1163,16 @@ def rebuild_volume(
     info["t_iso"] = round(time.time() - t0, 2)
     info["vol_faces"] = int(len(vol_mesh.faces))
     info["vol_folds"] = int(len(fold_edges(vol_mesh)))
+    if neighbors and log:  # 调试：等值面（切颈缘之前）上的邻接，和最终比较，看是哪一步推进去的
+        try:
+            from ..crown_quality import proximal
+
+            vw = trimesh.Trimesh(to_world(vol_mesh.vertices), np.asarray(vol_mesh.faces), process=False)
+            pts = np.asarray(trimesh.sample.sample_surface(vw, 60000, seed=0)[0])
+            info["contacts_iso"] = {str(k): round(float(proximal(pts, float(vw.area), nb, np.asarray(frame.up, float))["gap"]), 3)
+                                    for k, nb in neighbors.items() if nb is not None and len(nb.faces)}
+        except Exception as exc:  # noqa: BLE001
+            info["contacts_iso_error"] = str(exc)[:100]
     if log:
         log(f"        体积法等值面({iso_kind},c={close_used},χ={info['euler']})：{len(vol_mesh.faces)} 面，水密 {vol_mesh.is_watertight}，翻边 {info['vol_folds']}（vox {info['t_vox']}s / edt {info['t_edt']}s / iso {info['t_iso']}s）")
 
@@ -1127,6 +1254,17 @@ def rebuild_volume(
     info["t_cut"] = round(time.time() - t0, 2)
     info["t_total"] = round(time.time() - t_start, 2)
     info["folds"] = int(len(fold_edges(out_world)))
+    if neighbors:
+        # 最终邻接（和评分卡同一口径量）：> 0 有缝，< 0 挤进邻牙的深度
+        try:
+            from ..crown_quality import proximal
+
+            pts = np.asarray(trimesh.sample.sample_surface(out_world, 60000, seed=0)[0])
+            # 不排除颈缘附近的点：前磨牙牙冠矮，接触点本来就靠近颈缘，排除 0.5 mm 后 45 号示例反而误报 0.28 / 0.50 mm 的缝
+            info["contacts_vol"] = {str(k): round(float(proximal(pts, float(out_world.area), nb, np.asarray(frame.up, float))["gap"]), 3)
+                                    for k, nb in neighbors.items() if nb is not None and len(nb.faces)}
+        except Exception as exc:  # noqa: BLE001
+            info["contacts_vol_error"] = f"{type(exc).__name__}: {exc}"[:120]
     if log:
-        log(f"        体积法完成：面数 {len(out_world.faces)}，翻边 {info['folds']}，耗时 {info['t_total']}s")
+        log(f"        体积法完成：面数 {len(out_world.faces)}，翻边 {info['folds']}，邻接 {info.get('contacts_vol')}，耗时 {info['t_total']}s")
     return out_world, info

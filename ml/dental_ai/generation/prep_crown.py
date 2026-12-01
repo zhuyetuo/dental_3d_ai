@@ -648,6 +648,13 @@ def generate_prep_crown(
     nfold("平滑3")
     enforce_thickness()  # 第二次退开邻牙、平滑也可能变薄（评分卡上个别磨牙最薄 0.12 mm）
     nfold("补厚3")
+    # 最后再贴一次邻接、之后不再平滑：上面的局部 Taubin 会把接触凸点抹掉一点（11-28 起邻接单测差 0.02–0.05 mm 过不了）。
+    # 多数是往外贴；个别要往回缩时可能薄一点，后面的最薄检查会报出来。有显卡时体积法还会在距离场里再做一次邻接
+    import torch as _torch0
+
+    if os.environ.get("PREP_FINAL_CONTACT", "0" if _torch0.cuda.is_available() else "1") == "1":
+        contacts, contact_warnings = adjust_contacts(outer, neighbors, prefs.contacts_distance, far, ramp=contact_ramp, iterations=24)
+        nfold("邻接3")
     if antagonist is not None:  # 邻接、补厚度都可能又顶到对颌：最后再磨一遍（只磨不抬），和缺失牙流程一样
         again, _ = adjust_occlusion(outer, antagonist, np.asarray(up, dtype=float), prefs.occlusion_distance, far, lift=False)
         nfold("咬合2")
@@ -671,7 +678,14 @@ def generate_prep_crown(
             new_outer, rebuild_info = rebuild_volume(
                 outer, outer_loop, inner, inner_loop, frame,
                 prefs.crown_thickness, margin, gap_taper + 0.5, margin_thickness=margin_thickness, log=lg,
+                neighbors=neighbors, contact_target=prefs.contacts_distance,
             )
+            cv = rebuild_info.get("contacts_vol")
+            if new_outer is not None and cv:
+                # 邻接在体积法里重新做过：报告和警告按最终牙冠量到的为准（之前那次调整的“未达到目标”作废）
+                contacts = {int(k): v for k, v in cv.items()}
+                contact_warnings = [f"与 {k} 的邻接距离 {v:.2f} mm，未达到目标 {prefs.contacts_distance:.2f} mm"
+                                    for k, v in contacts.items() if v is not None and v <= 3.0 and abs(v - prefs.contacts_distance) > 0.1]
         elif rb_mode == "full":  # 方案 A：整面重建，颈缘靠拉链 / 切 + 吸
             new_outer, rebuild_info = rebuild_full(outer, outer_loop, frame.polar, np.asarray(frame.up, float), thick,
                                                    prefs.crown_thickness, margin, gap_taper + 0.5, log=lg)
