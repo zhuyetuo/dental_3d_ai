@@ -269,8 +269,8 @@ export function App() {
         {(
           [
             { key: "segment", title: "分割示例", defaultOpen: false },
-            { key: "generate", title: "生成示例", defaultOpen: true },
-            { key: "seg_gen", title: "分割 + 生成示例", defaultOpen: true },
+            { key: "generate", title: "生成示例", defaultOpen: false },
+            { key: "seg_gen", title: "分割 + 生成示例", defaultOpen: false },
           ] as const
         ).map((sec) => {
           const items = demos.filter((d) => (d.category ?? "generate") === sec.key);
@@ -296,7 +296,7 @@ export function App() {
           );
         })}
 
-        <details open className="fold upload">
+        <details className="fold upload">
           <summary>用户上传数据（分割 + 生成）</summary>
           <form onSubmit={upload}>
             <p className="note" style={{ marginTop: 0, marginBottom: 10 }}>
