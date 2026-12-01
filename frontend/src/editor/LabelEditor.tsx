@@ -7,12 +7,16 @@ import {
   Adjacency,
   buildAdjacency,
   countLabels,
+  evaluateSegmentation,
   fillColors,
+  fillDiffColors,
   floodFill,
   GUM,
   Jaw,
   LabelState,
   makeChange,
+  SegCompare,
+  SegEval,
   splitByPlane,
   Stroke,
   verticesInSphere,
@@ -48,6 +52,11 @@ export interface LabelEditorProps extends Overlays {
   plyUrl: string;
   /** Teeth3DS 格式的标签文件 */
   labelsUrl: string;
+  /** 原始标注（Ground Truth）标签文件：用于分割示例定量和可视化对比 */
+  gtLabelsUrl?: string;
+  /** 分割对比视图：pred = 预测结果，gt = 原始标注，diff = 差异高亮 */
+  segCompare?: SegCompare;
+  onSegEval?: (ev: SegEval | null) => void;
   jaw: Jaw;
   onSave: (labels: number[]) => Promise<void>;
   onDirtyChange?: (dirty: boolean) => void;
@@ -66,6 +75,7 @@ interface Loaded {
   colors: THREE.BufferAttribute;
   positions: ArrayLike<number>;
   state: LabelState;
+  gtLabels?: Int32Array;
   fullIndex: THREE.BufferAttribute;
   viewFrame?: ViewFrame;
   adjacency?: Adjacency;
@@ -74,6 +84,9 @@ interface Loaded {
 export function LabelEditor({
   plyUrl,
   labelsUrl,
+  gtLabelsUrl,
+  segCompare = "pred",
+  onSegEval,
   jaw,
   onSave,
   onDirtyChange,
@@ -93,7 +106,7 @@ export function LabelEditor({
   const [mode, setMode] = useState<Mode>("view");
   const [active, setActive] = useState<number>(jaw === "upper" ? 11 : 31);
   const [radius, setRadius] = useState(1.5);
-  const [hover, setHover] = useState<number | null>(null);
+  const [hover, setHover] = useState<{ pred: number; gt?: number } | null>(null);
   const [status, setStatus] = useState({ changed: 0, canUndo: false, canRedo: false, counts: new Map<number, number>() });
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -108,8 +121,8 @@ export function LabelEditor({
   const margin = useMarginEditor({ ctx, mesh: meshGetter, loadedKey, marginsUrl, enabled: mode === "margin", active });
 
   // 事件处理里读取最新值
-  const latest = useRef({ mode, active, radius });
-  latest.current = { mode, active, radius };
+  const latest = useRef({ mode, active, radius, segCompare });
+  latest.current = { mode, active, radius, segCompare };
 
   const refresh = useCallback(() => {
     const d = data.current;
@@ -117,12 +130,32 @@ export function LabelEditor({
     setStatus({ changed: d.state.changed, canUndo: d.state.canUndo, canRedo: d.state.canRedo, counts: countLabels(d.state.labels) });
   }, []);
 
-  const recolor = useCallback((indices: ArrayLike<number>) => {
-    const d = data.current;
-    if (!d || !indices.length) return;
-    fillColors(d.colors.array as Float32Array, d.state.labels, indices);
+  const applySegColors = useCallback((d: Loaded, modeCmp: SegCompare) => {
+    const arr = d.colors.array as Float32Array;
+    if (modeCmp === "gt" && d.gtLabels) {
+      fillColors(arr, d.gtLabels);
+    } else if (modeCmp === "diff" && d.gtLabels) {
+      fillDiffColors(arr, d.state.labels, d.gtLabels);
+    } else {
+      fillColors(arr, d.state.labels);
+    }
     d.colors.needsUpdate = true;
   }, []);
+
+  const recolor = useCallback(
+    (indices: ArrayLike<number>) => {
+      const d = data.current;
+      if (!d || !indices.length) return;
+      if (latest.current.segCompare === "pred" || !d.gtLabels) {
+        fillColors(d.colors.array as Float32Array, d.state.labels, indices);
+        d.colors.needsUpdate = true;
+      } else {
+        applySegColors(d, latest.current.segCompare);
+      }
+      if (d.gtLabels) onSegEval?.(evaluateSegmentation(d.state.labels, d.gtLabels));
+    },
+    [applySegColors, onSegEval],
+  );
 
   useEffect(() => {
     onDirtyChange?.(status.changed > 0 || margin.dirty);
@@ -135,8 +168,13 @@ export function LabelEditor({
     let cancelled = false;
     setLoading(true);
     setError(null);
-    Promise.all([loadGeometry(plyUrl), fetch(labelsUrl, { cache: "no-store" }).then((r) => r.json())])
-      .then(([geometry, json]) => {
+    const gtPromise = gtLabelsUrl
+      ? fetch(gtLabelsUrl, { cache: "no-store" })
+          .then((r) => (r.ok ? r.json() : null))
+          .catch(() => null)
+      : Promise.resolve(null);
+    Promise.all([loadGeometry(plyUrl), fetch(labelsUrl, { cache: "no-store" }).then((r) => r.json()), gtPromise])
+      .then(([geometry, json, gtJson]) => {
         if (cancelled) return;
         const labels = Int32Array.from(json.labels as number[]);
         const n = geometry.getAttribute("position").count;
@@ -164,14 +202,19 @@ export function LabelEditor({
         cursor.current = ring;
         const viewFrame = computeArchViewFrame(geometry, state.labels);
         frameCamera(scene, geometry, viewFrame);
-        data.current = {
+        const gtArr = gtJson && Array.isArray(gtJson.labels) && gtJson.labels.length === n ? Int32Array.from(gtJson.labels as number[]) : undefined;
+        const loadedObj: Loaded = {
           mesh,
           colors,
           positions: geometry.getAttribute("position").array,
           state,
+          gtLabels: gtArr,
           fullIndex: geometry.index,
           viewFrame,
         };
+        data.current = loadedObj;
+        applySegColors(loadedObj, latest.current.segCompare);
+        onSegEval?.(gtArr ? evaluateSegmentation(state.labels, gtArr) : null);
         refresh();
         setLoadedKey((k) => k + 1);
       })
@@ -187,7 +230,14 @@ export function LabelEditor({
       }
       data.current = null;
     };
-  }, [ctx, plyUrl, labelsUrl, refresh]);
+  }, [ctx, plyUrl, labelsUrl, gtLabelsUrl, applySegColors, onSegEval, refresh]);
+
+  // 切换分割对比模式（预测 / 原始标注 / 差异高亮）时重新着色
+  useEffect(() => {
+    const d = data.current;
+    if (!d) return;
+    applySegColors(d, segCompare);
+  }, [loadedKey, segCompare, applySegColors]);
 
   // 局部视图：只保留生成牙冠周边的局部牙弓三角形，并自动拉近视角；关闭时恢复全颌
   useEffect(() => {
@@ -379,7 +429,7 @@ export function LabelEditor({
         const hit = pick(e);
         const d = data.current;
         if (stroke && hit) paint(hit.point);
-        setHover(hit && d ? d.state.labels[hit.vertex] : null);
+        setHover(hit && d ? { pred: d.state.labels[hit.vertex], gt: d.gtLabels?.[hit.vertex] } : null);
         const ring = cursor.current;
         if (ring) {
           ring.visible = Boolean(hit) && latest.current.mode === "brush";
@@ -579,7 +629,17 @@ export function LabelEditor({
           {measure !== null && <> · 距离：<b>{measure.toFixed(2)} mm</b></>}
           {adjusting && <> · 正在调整 {adjusting.fdi}{adjusting.dirty ? "（未保存）" : ""}</>}
           {margin.dirty && <> · 颈缘线有未保存的修改</>}
-          {hover !== null && <> · 鼠标处：<b>{hover === GUM ? "牙龈" : hover}</b></>}
+          {hover !== null && (
+            <>
+              {" "}· 鼠标处：<b>{hover.pred === GUM ? "牙龈" : hover.pred}</b>
+              {hover.gt !== undefined && (
+                <>
+                  （原始：{hover.gt === GUM ? "牙龈" : hover.gt}
+                  {hover.pred === hover.gt ? " ✓" : " ✗"}）
+                </>
+              )}
+            </>
+          )}
           {status.changed > 0 && <> · 未保存的修改：{status.changed} 个顶点</>}
         </div>
         {loading && <div className="status">加载中…</div>}
