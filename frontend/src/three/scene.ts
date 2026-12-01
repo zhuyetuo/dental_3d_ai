@@ -15,6 +15,7 @@ export interface SceneContext {
   content: THREE.Group;
   /** 生成牙、牙颈线等叠加层放这里 */
   overlays: THREE.Group;
+  light: THREE.DirectionalLight;
 }
 
 /** 创建渲染器、灯光、相机和轨道控制，挂到 host 上；组件卸载时释放。 */
@@ -41,7 +42,7 @@ export function useScene(host: RefObject<HTMLDivElement>): RefObject<SceneContex
     camera.up.set(0, 0, 1);
     camera.position.set(0, -80, 80);
     const controls = new OrbitControls(camera, renderer.domElement);
-    ctx.current = { renderer, scene, camera, controls, content, overlays };
+    ctx.current = { renderer, scene, camera, controls, content, overlays, light };
 
     const resize = () => {
       const { clientWidth: w, clientHeight: h } = el;
@@ -93,12 +94,152 @@ export function loadGeometry(url: string): Promise<THREE.BufferGeometry> {
   });
 }
 
-/** 相机对准模型。 */
-export function frameCamera(ctx: SceneContext, geometry: THREE.BufferGeometry) {
+export interface ViewFrame {
+  up: THREE.Vector3;
+  front: THREE.Vector3;
+}
+
+/** 根据分割标签与网格几何自动计算统一的解剖学视角坐标系（up = 咬合面朝向，front = 前牙/颊侧朝向）。
+ * 解决 Teeth3DS（+Z 朝上）、Bite2Text（坐标各异）、局部牙弓（+Y 朝上）打开时角度不统一的问题。 */
+export function computeArchViewFrame(geometry: THREE.BufferGeometry, labels?: ArrayLike<number>): ViewFrame | undefined {
+  const pos = geometry.getAttribute("position");
+  if (!pos || pos.count < 30) return undefined;
+  if (!geometry.getAttribute("normal")) geometry.computeVertexNormals();
+  const nrm = geometry.getAttribute("normal");
+
+  const toothSum = new Map<number, [number, number, number, number]>();
+  const cTeeth = new THREE.Vector3();
+  const cGum = new THREE.Vector3();
+  const nTeeth = new THREE.Vector3();
+  let nT = 0, nG = 0;
+
+  for (let i = 0; i < pos.count; i++) {
+    const fdi = labels ? labels[i] : 1;
+    const x = pos.getX(i), y = pos.getY(i), z = pos.getZ(i);
+    if (fdi > 0) {
+      cTeeth.x += x; cTeeth.y += y; cTeeth.z += z; nT++;
+      if (nrm) { nTeeth.x += nrm.getX(i); nTeeth.y += nrm.getY(i); nTeeth.z += nrm.getZ(i); }
+      let acc = toothSum.get(fdi);
+      if (!acc) { acc = [0, 0, 0, 0]; toothSum.set(fdi, acc); }
+      acc[0] += x; acc[1] += y; acc[2] += z; acc[3] += 1;
+    } else {
+      cGum.x += x; cGum.y += y; cGum.z += z; nG++;
+    }
+  }
+  if (nT < 20) return undefined;
+  cTeeth.divideScalar(nT);
+  if (nG > 20) cGum.divideScalar(nG);
+
+  const centroids: { fdi: number; c: THREE.Vector3 }[] = [];
+  for (const [fdi, [sx, sy, sz, cnt]] of toothSum.entries()) {
+    if (cnt >= 10) centroids.push({ fdi, c: new THREE.Vector3(sx / cnt, sy / cnt, sz / cnt) });
+  }
+
+  const pts = centroids.length >= 5 ? centroids.map((t) => t.c) : null;
+  let cxx = 0, cxy = 0, cxz = 0, cyy = 0, cyz = 0, czz = 0;
+  if (pts) {
+    const mean = new THREE.Vector3();
+    for (const p of pts) mean.add(p);
+    mean.divideScalar(pts.length);
+    for (const p of pts) {
+      const dx = p.x - mean.x, dy = p.y - mean.y, dz = p.z - mean.z;
+      cxx += dx * dx; cxy += dx * dy; cxz += dx * dz;
+      cyy += dy * dy; cyz += dy * dz; czz += dz * dz;
+    }
+  } else {
+    const step = Math.max(1, Math.floor(pos.count / 2000));
+    for (let i = 0; i < pos.count; i += step) {
+      if (labels && labels[i] <= 0) continue;
+      const dx = pos.getX(i) - cTeeth.x, dy = pos.getY(i) - cTeeth.y, dz = pos.getZ(i) - cTeeth.z;
+      cxx += dx * dx; cxy += dx * dy; cxz += dx * dz;
+      cyy += dy * dy; cyz += dy * dz; czz += dz * dz;
+    }
+  }
+
+  const A = [
+    [cxx, cxy, cxz],
+    [cxy, cyy, cyz],
+    [cxz, cyz, czz],
+  ];
+  const V = [
+    [1, 0, 0],
+    [0, 1, 0],
+    [0, 0, 1],
+  ];
+  for (let iter = 0; iter < 20; iter++) {
+    let p = 0, q = 1, maxOff = Math.abs(A[0][1]);
+    if (Math.abs(A[0][2]) > maxOff) { p = 0; q = 2; maxOff = Math.abs(A[0][2]); }
+    if (Math.abs(A[1][2]) > maxOff) { p = 1; q = 2; maxOff = Math.abs(A[1][2]); }
+    if (maxOff < 1e-10) break;
+    const phi = 0.5 * Math.atan2(2 * A[p][q], A[q][q] - A[p][p]);
+    const c = Math.cos(phi), s = Math.sin(phi);
+    const app = A[p][p], aqq = A[q][q], apq = A[p][q];
+    A[p][p] = c * c * app - 2 * s * c * apq + s * s * aqq;
+    A[q][q] = s * s * app + 2 * s * c * apq + c * c * aqq;
+    A[p][q] = A[q][p] = 0;
+    const r = 3 - p - q;
+    const arp = A[r][p], arq = A[r][q];
+    A[r][p] = A[p][r] = c * arp - s * arq;
+    A[r][q] = A[q][r] = s * arp + c * arq;
+    for (let k = 0; k < 3; k++) {
+      const vkp = V[k][p], vkq = V[k][q];
+      V[k][p] = c * vkp - s * vkq;
+      V[k][q] = s * vkp + c * vkq;
+    }
+  }
+  const eigs = [A[0][0], A[1][1], A[2][2]];
+  let minIdx = 0;
+  if (eigs[1] < eigs[minIdx]) minIdx = 1;
+  if (eigs[2] < eigs[minIdx]) minIdx = 2;
+  const up = new THREE.Vector3(V[0][minIdx], V[1][minIdx], V[2][minIdx]).normalize();
+
+  const refUp = nG > 20 ? cTeeth.clone().sub(cGum) : nTeeth.clone();
+  if (refUp.lengthSq() > 1e-6 && up.dot(refUp) < 0) up.negate();
+
+  const cFront = new THREE.Vector3(), cBack = new THREE.Vector3();
+  let nF = 0, nB = 0;
+  for (const t of centroids) {
+    const posInQuad = t.fdi % 10;
+    if (posInQuad >= 1 && posInQuad <= 3) { cFront.add(t.c); nF++; }
+    else if (posInQuad >= 5) { cBack.add(t.c); nB++; }
+  }
+  let front = new THREE.Vector3();
+  if (nF > 0 && nB > 0) {
+    front.copy(cFront.divideScalar(nF)).sub(cBack.divideScalar(nB));
+  } else if (centroids.length >= 2) {
+    const sorted = [...centroids].sort((a, b) => a.fdi - b.fdi);
+    const md = sorted[sorted.length - 1].c.clone().sub(sorted[0].c);
+    front.crossVectors(up, md);
+  }
+  front.addScaledVector(up, -front.dot(up));
+  if (front.lengthSq() < 1e-6) {
+    const fallback = Math.abs(up.z) < 0.9 ? new THREE.Vector3(0, 0, 1) : new THREE.Vector3(0, -1, 0);
+    front.copy(fallback).addScaledVector(up, -fallback.dot(up));
+  }
+  front.normalize();
+  return { up, front };
+}
+
+/** 相机对准模型（有解剖坐标系 frame 时自动统一到前上方 45° 咬合视角）。 */
+export function frameCamera(ctx: SceneContext, geometry: THREE.BufferGeometry, frame?: ViewFrame) {
   geometry.computeBoundingSphere();
   const { center, radius } = geometry.boundingSphere!;
   ctx.controls.target.copy(center);
-  ctx.camera.position.copy(center).add(new THREE.Vector3(0, -radius * 1.6, radius * 1.6));
+  if (frame) {
+    ctx.camera.up.copy(frame.up);
+    ctx.camera.position
+      .copy(center)
+      .addScaledVector(frame.front, radius * 1.35)
+      .addScaledVector(frame.up, radius * 1.65);
+    ctx.light.position
+      .copy(center)
+      .addScaledVector(frame.front, radius * 1.8)
+      .addScaledVector(frame.up, radius * 3.0);
+  } else {
+    ctx.camera.up.set(0, 0, 1);
+    ctx.camera.position.copy(center).add(new THREE.Vector3(0, -radius * 1.6, radius * 1.6));
+  }
+  ctx.controls.update();
 }
 
 export type Compare = "off" | "overlay" | "heat" | "original" | "side";

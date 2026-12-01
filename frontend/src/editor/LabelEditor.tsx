@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import * as THREE from "three";
 import { TransformControls } from "three/examples/jsm/controls/TransformControls.js";
 import { acceleratedRaycast, computeBoundsTree, disposeBoundsTree } from "three-mesh-bvh";
-import { frameCamera, loadGeometry, Overlays, useOverlays, useScene } from "../three/scene";
+import { computeArchViewFrame, frameCamera, loadGeometry, Overlays, useOverlays, useScene } from "../three/scene";
 import {
   Adjacency,
   buildAdjacency,
@@ -160,7 +160,7 @@ export function LabelEditor({
         ring.visible = false;
         scene.content.add(ring);
         cursor.current = ring;
-        frameCamera(scene, geometry);
+        frameCamera(scene, geometry, computeArchViewFrame(geometry, state.labels));
         data.current = { mesh, colors, positions: geometry.getAttribute("position").array, state };
         refresh();
         setLoadedKey((k) => k + 1);
