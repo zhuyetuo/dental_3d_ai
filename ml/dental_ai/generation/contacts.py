@@ -150,7 +150,7 @@ def adjust_contacts(
             a = np.clip(1.0 + s / L, 0.0, 1.0)
             a = a * a * (3 - 2 * a)
             q2 = (rel ** 2).sum(axis=1) - s ** 2
-            sl = float(os.environ.get("CONTACT_LATERAL_BACK", "2.8")) if retract else float(os.environ.get("CONTACT_LATERAL", "2.0"))
+            sl = float(os.environ.get("CONTACT_LATERAL_BACK", "2.8")) if retract else float(os.environ.get("CONTACT_LATERAL", "3.2"))
             return a * np.exp(-q2 / (2 * sl * sl)) * rw
         # 原来的：接触点上 σ = 1 mm 的高斯鼓包（CONTACT_MODE=gauss）
         return np.exp(-((crown.vertices[idx] - contact) ** 2).sum(axis=1) / (2 * sigma2)) * rw
