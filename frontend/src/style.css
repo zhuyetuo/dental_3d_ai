@@ -247,3 +247,8 @@ details.fold form::before { content: none; }
 .step ul.pick small { margin-left: 6px; color: var(--muted); }
 .step button.ghost { background: transparent; border: 1px solid var(--line); color: var(--fg); }
 .step button:disabled { opacity: 0.5; cursor: default; }
+
+/* 上传表单内的高级选项 */
+details.adv { margin: 4px 0 12px; border-top: 1px solid var(--line-soft); padding-top: 8px; }
+details.adv > summary { cursor: pointer; font-size: 12px; color: var(--muted); user-select: none; margin-bottom: 8px; }
+details.adv > summary:hover { color: var(--fg); }

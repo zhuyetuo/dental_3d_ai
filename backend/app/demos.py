@@ -46,7 +46,13 @@ def list_demos() -> list[dict]:
             reason = "本地示例数据不存在（运行 scripts/make_demos.py --local）"
         elif d.get("requires") == "segmenter" and not ok:
             reason = "需要分割模型（GPU 服务或 CPU 基线）"
-        out.append(dict(d, available=reason is None, unavailable_reason=reason))
+        cat = d.get("category")
+        if not cat:
+            if d.get("labels", True) is False:
+                cat = "seg_gen" if (d.get("prepared") or d.get("missing")) else "segment"
+            else:
+                cat = "generate"
+        out.append(dict(d, category=cat, available=reason is None, unavailable_reason=reason))
     return out
 
 

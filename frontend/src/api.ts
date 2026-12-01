@@ -72,6 +72,7 @@ export interface Demo {
   title: string;
   description: string;
   jaw: Jaw;
+  category?: "segment" | "generate" | "seg_gen";
   available: boolean;
   unavailable_reason?: string | null;
   /** 本地示例（demo/local，不在仓库里） */

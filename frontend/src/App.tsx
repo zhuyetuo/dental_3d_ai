@@ -28,6 +28,7 @@ export function App() {
   const [showCervical, setShowCervical] = useState(true);
   /** 展开的二级面板：示例 id，或 "__uploads"（自己上传的） */
   const [openGroup, setOpenGroup] = useState<string | null>(null);
+  const [uploadJaw, setUploadJaw] = useState<"upper" | "lower">("lower");
   const [antagonistOpacity, setAntagonistOpacity] = useState(0.32);
   const [compare, setCompare] = useState<Compare>("off");
   /** 并排对比时原始牙和生成的牙之间的间隔（mm） */
@@ -181,20 +182,52 @@ export function App() {
   async function upload(e: React.FormEvent<HTMLFormElement>) {
     e.preventDefault();
     setError(null);
-    const form = new FormData(e.currentTarget);
+    const raw = new FormData(e.currentTarget);
+    const jaw = String(raw.get("jaw") || "lower") as "upper" | "lower";
+    const upperFile = raw.get("upper_mesh");
+    const lowerFile = raw.get("lower_mesh");
+    if (!(upperFile instanceof File) || upperFile.size === 0 || !(lowerFile instanceof File) || lowerFile.size === 0) {
+      setError("请同时上传上颌和下颌口扫网格（STL/PLY/OBJ）");
+      return;
+    }
+    const prepText = String(raw.get("prepared") || "").trim();
+    const prepNums = prepText
+      .replace(/，/g, ",")
+      .split(/[\s,]+/)
+      .filter(Boolean)
+      .map(Number);
+    if (prepNums.length === 0 || prepNums.some((n) => !Number.isInteger(n))) {
+      setError("请填写要生成的预备体牙号（FDI），如 46 或 16");
+      return;
+    }
+    const validFdi = (n: number) =>
+      jaw === "upper"
+        ? (n >= 11 && n <= 18) || (n >= 21 && n <= 28)
+        : (n >= 31 && n <= 38) || (n >= 41 && n <= 48);
+    const bad = prepNums.filter((n) => !validFdi(n));
+    if (bad.length > 0) {
+      setError(`牙号 ${bad.join(", ")} 不属于${jaw === "upper" ? "上颌 (11-18, 21-28)" : "下颌 (31-38, 41-48)"}`);
+      return;
+    }
+    const form = new FormData();
+    form.set("jaw", jaw);
+    form.set("mesh", jaw === "upper" ? upperFile : lowerFile);
+    form.set("antagonist", jaw === "upper" ? lowerFile : upperFile);
+    form.set("prepared", prepNums.join(","));
+    form.set("generate", raw.get("gen_missing") ? "auto" : "none");
+    const labelsFile = raw.get("labels");
+    if (labelsFile instanceof File && labelsFile.size > 0) {
+      form.set("labels", labelsFile);
+    }
     const prefs: Record<string, number> = {};
     for (const { key } of PREFERENCE_FIELDS) {
-      prefs[key] = Number(form.get(key));
-      form.delete(key);
+      prefs[key] = Number(raw.get(key));
     }
     form.set("preferences", JSON.stringify(prefs));
-    for (const key of ["labels", "antagonist"]) {
-      const f = form.get(key);
-      if (f instanceof File && f.size === 0) form.delete(key);
-    }
     try {
       const c = await api.createCase(form);
       setCurrent(await api.runCase(c.id));
+      setOpenGroup("__uploads");
       refresh();
     } catch (err) {
       setError(String(err));
@@ -233,84 +266,102 @@ export function App() {
           Dental <b>3D</b> AI
           <small>口扫 → 分割 → 缺牙检测 → 牙冠设计</small>
         </h1>
-        <details className="fold upload">
-          <summary>上传自己的口扫</summary>
-        <form onSubmit={upload}>
-          <label>
-            颌位
-            <select name="jaw" defaultValue="lower">
-              <option value="upper">上颌</option>
-              <option value="lower">下颌</option>
-            </select>
-          </label>
-          <label>
-            口扫网格 (STL/PLY/OBJ)
-            <input type="file" name="mesh" accept=".stl,.ply,.obj" required />
-          </label>
-          <label>
-            标签 JSON（可选，Teeth3DS 格式）
-            <input type="file" name="labels" accept=".json" />
-          </label>
-          <label>
-            预备体牙号（可选，逗号分隔，如 46,36）
-            <input type="text" name="prepared" placeholder="自动检测这些牙的颈缘线" />
-          </label>
-          <label>
-            对颌网格（可选，用于咬合约束）
-            <input type="file" name="antagonist" accept=".stl,.ply,.obj" />
-          </label>
-          <label>
-            上传后
-            <select name="generate" defaultValue="auto">
-              <option value="auto">分割，并生成检测到的全部缺失牙</option>
-              <option value="none">只分割（之后在第 2 步选要生成的牙）</option>
-            </select>
-          </label>
-          <fieldset>
-            <legend>设计参数 (mm)</legend>
-            {PREFERENCE_FIELDS.map((f) => (
-              <label key={f.key} className="pref">
-                {f.label}
-                <input type="number" name={f.key} step="0.01" defaultValue={f.value} />
+        {(
+          [
+            { key: "segment", title: "分割示例", defaultOpen: false },
+            { key: "generate", title: "生成示例", defaultOpen: true },
+            { key: "seg_gen", title: "分割 + 生成示例", defaultOpen: true },
+          ] as const
+        ).map((sec) => {
+          const items = demos.filter((d) => (d.category ?? "generate") === sec.key);
+          if (items.length === 0) return null;
+          return (
+            <details key={sec.key} open={sec.defaultOpen} className="fold">
+              <summary>{sec.title}</summary>
+              <ul className="demos">
+                {items.map((d) => {
+                  const runs = cases.filter((c) => c.demo?.id === d.id).length;
+                  return (
+                    <li key={d.id} className={openGroup === d.id ? "open" : ""}>
+                      <button type="button" disabled={!d.available} onClick={() => setOpenGroup(openGroup === d.id ? null : d.id)} title={d.description}>
+                        {d.title}
+                        {runs > 0 && <em>{runs}</em>}
+                      </button>
+                      <small>{d.available ? d.description : d.unavailable_reason}</small>
+                    </li>
+                  );
+                })}
+              </ul>
+            </details>
+          );
+        })}
+
+        <details open className="fold upload">
+          <summary>用户上传数据（分割 + 生成）</summary>
+          <form onSubmit={upload}>
+            <p className="note" style={{ marginTop: 0, marginBottom: 10 }}>
+              请上传咬合对齐的<b>上颌 + 下颌</b>口扫（含预备体），并指定要生成牙冠的预备体牙号，系统自动完成分割、颈缘线检测与牙冠生成。
+            </p>
+            <label>
+              上颌口扫网格 (STL/PLY/OBJ) *
+              <input type="file" name="upper_mesh" accept=".stl,.ply,.obj" required />
+            </label>
+            <label>
+              下颌口扫网格 (STL/PLY/OBJ) *
+              <input type="file" name="lower_mesh" accept=".stl,.ply,.obj" required />
+            </label>
+            <label>
+              预备体所在颌位 *
+              <select name="jaw" value={uploadJaw} onChange={(e) => setUploadJaw(e.target.value as "upper" | "lower")}>
+                <option value="lower">下颌（牙号 31–38, 41–48）</option>
+                <option value="upper">上颌（牙号 11–18, 21–28）</option>
+              </select>
+            </label>
+            <label>
+              要生成的预备体牙号（FDI）*
+              <input
+                type="text"
+                name="prepared"
+                required
+                placeholder={uploadJaw === "upper" ? "如 16 或 15,16（上颌 11–28）" : "如 46 或 45,46（下颌 31–48）"}
+              />
+            </label>
+            <label className="inline" style={{ marginBottom: 10 }}>
+              <input type="checkbox" name="gen_missing" />
+              同时生成自动检测到的缺失牙
+            </label>
+            <details className="adv">
+              <summary>高级选项（标签 / 设计参数）</summary>
+              <label>
+                已有标签 JSON（可选，不传则自动分割）
+                <input type="file" name="labels" accept=".json" />
               </label>
-            ))}
-          </fieldset>
-          <button type="submit">上传并处理</button>
-        </form>
+              <fieldset>
+                <legend>设计参数 (mm)</legend>
+                {PREFERENCE_FIELDS.map((f) => (
+                  <label key={f.key} className="pref">
+                    {f.label}
+                    <input type="number" name={f.key} step="0.01" defaultValue={f.value} />
+                  </label>
+                ))}
+              </fieldset>
+            </details>
+            <button type="submit">上传并分割生成</button>
+          </form>
+          {cases.some((c) => !c.demo) && (
+            <ul className="demos" style={{ marginTop: 8 }}>
+              <li className={openGroup === "__uploads" ? "open" : ""}>
+                <button type="button" onClick={() => setOpenGroup(openGroup === "__uploads" ? null : "__uploads")}>
+                  我上传的口扫记录
+                  <em>{cases.filter((c) => !c.demo).length}</em>
+                </button>
+                <small>查看自己上传并处理过的病例</small>
+              </li>
+            </ul>
+          )}
         </details>
         {error && <p className="error">{error}</p>}
-
-        {demos.length > 0 && (
-          <>
-            <details open className="fold">
-              <summary>病例</summary>
-            <ul className="demos">
-              {demos.map((d) => {
-                const runs = cases.filter((c) => c.demo?.id === d.id).length;
-                return (
-                  <li key={d.id} className={openGroup === d.id ? "open" : ""}>
-                    <button type="button" disabled={!d.available} onClick={() => setOpenGroup(openGroup === d.id ? null : d.id)} title={d.description}>
-                      {d.title}
-                      {runs > 0 && <em>{runs}</em>}
-                    </button>
-                    <small>{d.available ? d.description : d.unavailable_reason}</small>
-                  </li>
-                );
-              })}
-              {cases.some((c) => !c.demo) && (
-                <li className={openGroup === "__uploads" ? "open" : ""}>
-                  <button type="button" onClick={() => setOpenGroup(openGroup === "__uploads" ? null : "__uploads")}>
-                    我上传的口扫
-                    <em>{cases.filter((c) => !c.demo).length}</em>
-                  </button>
-                  <small>自己上传并处理过的病例</small>
-                </li>
-              )}
-            </ul>
-            <p className="note">示例数据：Teeth3DS（CC BY-NC-ND 4.0），仅用于非商业演示</p>
-            </details>
-          </>
-        )}
+        <p className="note">示例数据：Teeth3DS（CC BY-NC-ND 4.0），仅用于非商业演示</p>
 
 
         {current && (

@@ -8,7 +8,8 @@
       36
     ],
     "labels": true,
-    "jaw": "lower"
+    "jaw": "lower",
+    "category": "generate"
   },
   {
     "id": "lower-prep-46",
@@ -19,7 +20,8 @@
       46
     ],
     "labels": true,
-    "jaw": "lower"
+    "jaw": "lower",
+    "category": "generate"
   },
   {
     "id": "upper-natural-gap-25",
@@ -27,7 +29,8 @@
     "description": "原始扫描本来就缺 25（缺隙约 5 mm），检测缺牙并生成",
     "scan": "016N696F_upper",
     "labels": true,
-    "jaw": "upper"
+    "jaw": "upper",
+    "category": "generate"
   },
   {
     "id": "upper-missing-16-26",
@@ -39,7 +42,8 @@
       26
     ],
     "labels": true,
-    "jaw": "upper"
+    "jaw": "upper",
+    "category": "generate"
   },
   {
     "id": "lower-multiple-missing",
@@ -47,13 +51,28 @@
     "description": "原始扫描缺 34（有缺隙）和两侧第二磨牙（游离端）",
     "scan": "RXKYWHG6_lower",
     "labels": true,
-    "jaw": "lower"
+    "jaw": "lower",
+    "category": "generate"
   },
   {
     "id": "lower-segment",
     "title": "只有网格：自动分割",
     "description": "不带标签上传，用分割模型（GPU 服务或 CPU 基线）自动分割和编号",
     "scan": "01KTSH6A_lower",
+    "labels": false,
+    "requires": "segmenter",
+    "jaw": "lower",
+    "category": "segment"
+  },
+  {
+    "id": "lower-prep-46-e2e",
+    "category": "seg_gen",
+    "title": "下颌 46 预备体：自动分割 + 颈缘线 + 牙冠",
+    "description": "不带标签上传，自动完成牙齿分割、46 号预备体颈缘线检测与全冠生成",
+    "scan": "01KTSH6A_lower",
+    "prepared": [
+      46
+    ],
     "labels": false,
     "requires": "segmenter",
     "jaw": "lower"
