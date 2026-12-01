@@ -18,7 +18,7 @@ td.w{white-space:normal;min-width:240px}
 <a href="https://github.com/zhuyetuo/dental_3d_ai">代码仓库</a></div></nav>
 <div class="wrap">
   <header>
-    <div class="eyebrow">还没做 / 做了一半 / 要很久才见效 · 更新于 2026-11-19</div>
+    <div class="eyebrow">还没做 / 做了一半 / 要很久才见效 · 更新于 2026-12-01</div>
     <h1>想法清单</h1>
     <p class="lead">先把手上的做完，再回来这里挑。每条写清楚：为什么值得做、现在到哪一步、要多少训练时间或什么数据。
     <span class="state mid">进行中</span> <span class="state">待做</span> <span class="state bad">缺数据</span> <span class="state ok">做完了（移到来时路）</span></p>
@@ -48,6 +48,12 @@ td.w{white-space:normal;min-width:240px}
     <h2>牙冠生成</h2>
     <div class="scroll"><table>
       <tr><th>想法</th><th>状态</th><th>为什么 / 现在到哪</th><th>代价</th></tr>
+      <tr><td>出口体积法重建（<code>PREP_REBUILD=vol</code>）</td><td><span class="state ok">做完了（11-30）</span></td><td class="w">0.06 mm GPU 三轴射线奇偶体素化 + 精确 3D EDT + CSG 保厚 + 亏格 0 稀疏 Surface Nets + 精确颈缘衔接。60 人 107 牙可打印 94.4%、磨牙 27/27 (100%)、体素路 11/11 (100%)、水密/厚度 100%，已默认上线</td><td class="cost">已完成</td></tr>
+      <tr><td>9 通道残差直线流模型（D + 颈缘 + 邻牙 + 对颌 + 高频损失）</td><td><span class="state ok">做完了（12-01）</span></td><td class="w">修复 <code>flow_sample</code> 残差 bug 并解锁 9 通道联合条件，训出方案 A（<code>radial_exp3_dmrf.pt</code>，60 人 <code>ref_rmse 0.417→0.408</code>，前磨牙 33 好/0 差，磨牙 100% 零翻折，已上线）与方案 B（<code>radial_exp4_tech.pt</code>，融合 9510 例技师牙冠，<code>cf_val</code> 降 40%、近中无接触 40%→36%，备用可切）</td><td class="cost">已完成</td></tr>
+      <tr><td>体积法 SDF 内部做轻微邻接补偿（不破零翻折）</td><td><span class="state">待做（优先）</span></td><td class="w">实验 1 证明重建后拉网格虽能把无接触率从 39% 降到 28%，但会引入个别翻折。下一步直接把邻牙距离场送进 <code>volumetric.py</code> 的 <code>phi_outer</code>（提取表面之前在接触区微调 +0.04 mm），既降无接触率又保持 100% 零翻折</td><td class="cost">半天</td></tr>
+      <tr><td>方案 B（技师微调模型）边缘微小翻折消除</td><td><span class="state">待做（优先）</span></td><td class="w">方案 B（<code>radial_exp4_tech.pt</code>）在 60 人上邻接明显更好（磨牙近中无接触 22% / 压进 4%）且更贴技师风格，但多了 4 颗 1–9 处颈缘附近翻折（90% vs 93.5%）。查清这 4 颗翻折位置并在 <code>volumetric.py</code> 切口/平滑里消掉后，可直接切方案 B 上线</td><td class="cost">半天</td></tr>
+      <tr><td>端到端 3D 神经 SDF 生成器（<code>sdf_crown.py</code>）升级到 128³ + 全牙位</td><td><span class="state mid">部分完成（12-01）</span></td><td class="w">实验 5 已验证 96³ 3D ResUNet 从预备体/邻牙/对颌 EDT 0.05 秒直出 <code>watertight=True, euler=2</code> 流形网格（<code>val_near_l1 = 0.172 mm</code>，<code>val_vol_iou = 0.855</code>），但 96³ 无形状锚点在 16/26 上偏高、近中压进。下一步：升级到 128³、输入加入 <code>toothgen_ctx</code> 粗形状 SDF 通道、用 Bite2Text 补齐全牙位 3D SDF 缓存</td><td class="cost">2–3 天</td></tr>
+      <tr><td>实体 3D 打印 / 切削试戴验证 + 多牙位真实技师数据采集</td><td><span class="state bad">需人工 / 临床</span></td><td class="w">数字指标已达可打印水平，需拿导出的 STL 实体打印/切削套在石膏/树脂模型上检查边缘密合、就位阻力与邻接松紧；同时需从合作技工所收集前磨牙/下颌磨牙/前牙的“真实预备体 + 技师牙冠”配对数据（200–500 例）突破风格与咬合上限</td><td class="cost">临床配合</td></tr>
       <tr><td><b>体素粗到细（照 VBCD 改结构）</b></td><td><span class="state mid">进行中（11-25）</span></td><td class="w">预备体 / 邻牙 / 对颌放进 128³ 体素（20 mm、0.156 mm 一格），3D 残差 U-Net 出牙冠表面占据 + 法向，表面体素再逐点精修（亚体素偏移 + 法向）。
       VBCD 代码不完整（导入的文件不存在、颈缘标记读成了曲率、裁剪中心用的是技师牙冠包围盒 = 真值），我们按论文结构自己实现：中心改用预备体包围盒、输入分 3 个通道。目标：真实预备体 CD-L2 0.404 → 0.353 以下</td><td class="cost">缓存 + 代码 1 天，训练每轮约 10–20 分钟</td></tr>
       <tr><td>损失：曲率 + 颈缘加权（CMPL）、法向损失、先粗后细</td><td><span class="state">部分</span></td><td class="w">MADCrowner / VBCD：每个点权重 exp(|曲率|) + 是否在颈缘线上，双向；法向 MSE；VBCD 前 40 万步只学粗形状，之后才加 CMPL 和法向。

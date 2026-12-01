@@ -71,6 +71,8 @@ td.w{white-space:normal;min-width:260px}
       <tr><td>2026-08</td><td>分割</td><td>TeethSplineSeg（B 样条牙弓坐标）</td><td class="w">PTv3 + 牙弓连续坐标，T-mIoU 92.6%，训练 2 小时、推理 0.8 秒</td></tr>
       <tr><td>2026</td><td>产业</td><td>exocad DentalCAD 3.3</td><td class="w">AI 支持最多 3 颗相邻后牙冠 / 3 单位桥，加上咬合垫 AI</td></tr>
       <tr><td>2026</td><td>生成</td><td>CrownFusion（MICCAI 2026，github.com/JohanYe/CrownFusion，MIT；数据 FDI 16 Crown Dataset）</td><td class="w">技师牙冠（只有 16 号牙）展成 3 通道几何图（调和参数化），微调的 FLUX VAE + SiT 潜空间扩散，条件 = 预备体 + 颈缘 + 15/17 + 对颌 45–47 的点云（3DShape2VecSet 编码，交叉注意力）。测试集 CD-L2 0.412 mm（VBCD 0.353、DMC 0.433），8 个方案约 5 分钟（4090）。<b>只放了训练代码，没有权重、没有推理脚本</b>。我们的形状模型在同一测试集 0.445 mm（中位 0.417），不到 1 秒；我们的径向深度图扩散也参考了它“3D 牙冠变成 2D 图再用图像扩散”的思路</td></tr>
+      <tr><td>2026-11-30</td><td>自研里程碑</td><td>体积法出口重建（<code>PREP_REBUILD=vol</code>）</td><td class="w">0.06 mm GPU 三轴射线奇偶体素化 + 按构造保厚 + 亏格 0 稀疏 Surface Nets + 精确颈缘衔接；60 人 107 牙可打印通过率从 9% 跃升至 <b>94.4%</b>（磨牙 27/27、体素路 11/11 全 100% 零翻折，水密/厚度 100%），解决网格后处理翻边顽疾</td></tr>
+      <tr><td>2026-12-01</td><td>自研里程碑</td><td>9 通道残差直线流（方案 A / B）+ 端到端 3D 神经 SDF 原型</td><td class="w">完成 5 组生成架构成对实验；9 通道残差 Rectified Flow（<code>radial_exp3_dmrf.pt</code>）60 人 <code>ref_rmse 0.417 → 0.408 mm</code>（36 好/1 差，前磨牙 33/0）上线；融合 9510 例技师牙冠微调版（<code>radial_exp4_tech.pt</code>）技师验证误差降 40%；96³ 端到端 3D 神经 SDF（<code>sdf_crown.py</code>）跑通 0.05 秒直出 <code>euler=2</code> 流形网格</td></tr>
     </table></div>
   </section>
 
@@ -81,7 +83,7 @@ td.w{white-space:normal;min-width:260px}
       <div class="step"><b>点云补全</b>DMC、ToothCR：上下文 → 补出缺的牙</div>
       <div class="step"><b>模板变形</b>MADCrowner、我们的形状模型：模板牙按上下文变形，形状稳</div>
       <div class="step new"><b>扩散生成</b>CrownGen、ToothCraft、CrownFusion：细节更像真牙，但形状会偏</div>
-      <div class="step new"><b>组合</b>我们 11-14：模板变形出形状 + 扩散补细节</div>
+      <div class="step new"><b>组合</b>我们 11-14 → 12-01：模板变形 + 9 通道残差直线流 + 体积法零翻折重建（3D 神经 SDF 原型已通）</div>
     </div>
     <p class="note">分割已经从“专用点云网络”走到“多视图渲染 + 视觉基础模型”和“点云 + 牙弓结构先验”两条路；
     颈缘线从几何规则走到网格二分类 / 点云生成。三条线的共同瓶颈都是数据：技工设计好的牙冠和颈缘线只在技工所和企业手里。</p>
