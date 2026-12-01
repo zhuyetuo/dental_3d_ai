@@ -2,11 +2,14 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { api, Case, Demo } from "./api";
 import type { MarginMap } from "./editor/margins";
 import { LabelEditor } from "./editor/LabelEditor";
+import { GUM, SegCompare, SegEval } from "./editor/labels";
 import { Viewer } from "./Viewer";
 import type { Compare } from "./three/scene";
 
 const COMPARE_TEXT: Record<Compare, string> = { off: "关", overlay: "叠加", heat: "偏差色图", original: "只看原始牙", side: "并排" };
 const COMPARE_NEXT: Record<Compare, Compare> = { off: "overlay", overlay: "side", side: "original", original: "heat", heat: "off" };
+const SEG_COMPARE_NEXT: Record<SegCompare, SegCompare> = { pred: "diff", diff: "gt", gt: "pred" };
+const SEG_COMPARE_TEXT: Record<SegCompare, string> = { pred: "预测结果", diff: "差异高亮", gt: "原始标注" };
 
 const KIND_TEXT = { space: "有缺隙，可修复", closed: "间隙已关闭", free_end: "游离端缺失" } as const;
 
@@ -41,6 +44,8 @@ export function App() {
   const [isolate, setIsolate] = useState(false);
   const [localOnly, setLocalOnly] = useState(false);
   const [showGenerated, setShowGenerated] = useState(true);
+  const [segCompare, setSegCompare] = useState<SegCompare>("pred");
+  const [segEval, setSegEval] = useState<SegEval | null>(null);
   /** 第 2 步里勾选的、要生成的缺失牙 */
   const [pick, setPick] = useState<Set<number>>(new Set());
   /** 正在提交“生成 / 重新分割”：按钮立刻给反馈，网络慢时也不会重复点 */
@@ -62,6 +67,8 @@ export function App() {
     if (c.id === current?.id) return;
     if (dirty && !window.confirm("当前病例有未保存的标注修改，确定要离开吗？")) return;
     setDirty(false);
+    setSegCompare("pred");
+    setSegEval(null);
     setCurrent(c);
     // 历史运行列表保持展开：连续点几次运行对比时不用每次重新打开
   }
@@ -504,6 +511,50 @@ export function App() {
                     </ul>
                   </>
                 )}
+                {current.files.gt_labels && (
+                  <>
+                    <h3>分割对比（vs 原始标注）</h3>
+                    <label>
+                      视图模式
+                      <select value={segCompare} onChange={(e) => setSegCompare(e.target.value as SegCompare)}>
+                        <option value="pred">预测结果</option>
+                        <option value="diff">差异高亮（定位错分/漏分/误分）</option>
+                        <option value="gt">原始标注（Ground Truth）</option>
+                      </select>
+                    </label>
+                    {segCompare === "diff" && (
+                      <ul className="legend">
+                        <li><i style={{ background: "#fa3830" }} />牙号标错（边界串号 / 错号）</li>
+                        <li><i style={{ background: "#ff9500" }} />漏分 FN（真牙标成牙龈）</li>
+                        <li><i style={{ background: "#bf5af2" }} />误分 FP（牙龈多标成牙）</li>
+                        <li><i style={{ background: "#8fc7a8" }} />预测正确</li>
+                      </ul>
+                    )}
+                    {segEval && (
+                      <>
+                        <p className="hint">
+                          总准确率 {(segEval.overallAcc * 100).toFixed(1)}% · 牙齿准确率 {(segEval.toothAcc * 100).toFixed(1)}% · mIoU {(segEval.meanIoU * 100).toFixed(1)}% · mDice {(segEval.meanDice * 100).toFixed(1)}%
+                        </p>
+                        <table className="compare">
+                          <thead>
+                            <tr><th>牙号</th><th>IoU</th><th>漏分</th><th>误分</th><th>主要混淆</th></tr>
+                          </thead>
+                          <tbody>
+                            {segEval.perTooth.map((t) => (
+                              <tr key={t.fdi}>
+                                <td>{t.fdi}</td>
+                                <td>{(t.iou * 100).toFixed(1)}%</td>
+                                <td>{t.fn}</td>
+                                <td>{t.fp}</td>
+                                <td>{t.topConfusion === null ? "-" : t.topConfusion === GUM ? "牙龈" : t.topConfusion}</td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </>
+                    )}
+                  </>
+                )}
                 <label className="inline">
                   <input type="checkbox" checked={showCervical} onChange={(e) => setShowCervical(e.target.checked)} />
                   显示牙颈线
@@ -677,6 +728,9 @@ export function App() {
             key={current.id}
             plyUrl={api.fileUrl(current.id, "result/segmentation.ply", version)}
             labelsUrl={api.fileUrl(current.id, "result/labels.json", version)}
+            gtLabelsUrl={current.files.gt_labels ? api.fileUrl(current.id, current.files.gt_labels) : undefined}
+            segCompare={segCompare}
+            onSegEval={setSegEval}
             jaw={current.jaw}
             onSave={saveLabels}
             onDirtyChange={onDirtyChange}
@@ -709,8 +763,20 @@ export function App() {
         ) : (
           <Viewer meshUrl={current ? api.fileUrl(current.id, current.files.mesh) : undefined} />
         )}
-        {current?.status === "done" && report && report.generated.length > 0 && (
+        {current?.status === "done" && report && (report.generated.length > 0 || Boolean(current.files.gt_labels)) && (
           <div className="viewbar" role="toolbar" aria-label="显示选项">
+            {current.files.gt_labels && (
+              <button
+                type="button"
+                className={segCompare !== "pred" ? "on" : ""}
+                onClick={() => setSegCompare(SEG_COMPARE_NEXT[segCompare])}
+                title="点一下依次切换：预测结果 / 差异高亮（红=错号、橙=漏分、紫=误分）/ 原始标注"
+              >
+                分割对比：{SEG_COMPARE_TEXT[segCompare]}
+              </button>
+            )}
+            {report.generated.length > 0 && (
+              <>
             <button type="button" className={showTags ? "on" : ""} onClick={() => setShowTags(!showTags)} title="牙上的“生成 牙号”标签">
               牙号标签：{showTags ? "显示" : "隐藏"}
             </button>
@@ -792,6 +858,8 @@ export function App() {
               >
                 对比原始牙：{COMPARE_TEXT[compare]}
               </button>
+            )}
+              </>
             )}
           </div>
         )}
