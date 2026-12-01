@@ -2,10 +2,11 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import * as THREE from "three";
 import { TransformControls } from "three/examples/jsm/controls/TransformControls.js";
 import { acceleratedRaycast, computeBoundsTree, disposeBoundsTree } from "three-mesh-bvh";
-import { computeArchViewFrame, filterIndexNearCenters, frameBounds, frameCamera, loadGeometry, Overlays, useOverlays, useScene, ViewFrame } from "../three/scene";
+import { computeArchViewFrame, filterIndexByLabels, frameBounds, frameCamera, loadGeometry, Overlays, useOverlays, useScene, ViewFrame } from "../three/scene";
 import {
   Adjacency,
   buildAdjacency,
+  chartOrder,
   countLabels,
   evaluateSegmentation,
   fillColors,
@@ -239,7 +240,7 @@ export function LabelEditor({
     applySegColors(d, segCompare);
   }, [loadedKey, segCompare, applySegColors]);
 
-  // 局部视图：只保留生成牙冠周边的局部牙弓三角形，并自动拉近视角；关闭时恢复全颌
+  // 局部视图：只显示生成牙冠的输入局部数据（预备体 + 左右邻牙 + 对颌邻牙），并拉近视角；关闭时恢复全颌与分割配色
   useEffect(() => {
     const scene = ctx.current;
     const d = data.current;
@@ -250,10 +251,50 @@ export function LabelEditor({
         d.mesh.geometry.setIndex(d.fullIndex);
         d.mesh.geometry.disposeBoundsTree();
         d.mesh.geometry.computeBoundsTree();
+        applySegColors(d, latest.current.segCompare);
         frameCamera(scene, d.mesh.geometry, d.viewFrame);
       }
       return;
     }
+
+    // 找出目标牙号及其左右邻牙（按牙弓顺序查找最近的现存邻牙）
+    const targetFdis = new Set<number>();
+    for (const url of urls) {
+      const m = /(?:crown|tooth)_(\d+)\.stl/.exec(url);
+      if (m) targetFdis.add(Number(m[1]));
+    }
+    for (const fdi of prepared) targetFdis.add(fdi);
+
+    const present = new Set<number>();
+    for (let i = 0; i < d.state.labels.length; i++) {
+      if (d.state.labels[i] > 0) present.add(d.state.labels[i]);
+    }
+    const order = chartOrder(jaw);
+    const keepNeighbors = new Set<number>();
+    for (const fdi of targetFdis) {
+      const pos = order.indexOf(fdi);
+      if (pos < 0) continue;
+      for (let i = pos - 1; i >= 0; i--) {
+        if (present.has(order[i]) && !targetFdis.has(order[i])) {
+          keepNeighbors.add(order[i]);
+          break;
+        }
+      }
+      for (let i = pos + 1; i < order.length; i++) {
+        if (present.has(order[i]) && !targetFdis.has(order[i])) {
+          keepNeighbors.add(order[i]);
+          break;
+        }
+      }
+    }
+    // 若没有预备体网格（如缺失牙修复），邻牙之外不包含目标牙；若有预备体则由 prep_<fdi>.stl 显示预备体
+    const hasPrepMeshes = Boolean(overlays.prepUrls && overlays.prepUrls.length > 0);
+    if (!hasPrepMeshes) {
+      for (const fdi of targetFdis) {
+        if (present.has(fdi)) keepNeighbors.add(fdi);
+      }
+    }
+
     let cancelled = false;
     Promise.all(
       urls.map((url) =>
@@ -264,23 +305,34 @@ export function LabelEditor({
       ),
     ).then((boxes) => {
       if (cancelled || data.current !== d) return;
-      const centers = boxes.map((b) => b.getCenter(new THREE.Vector3()));
-      const localIndex = filterIndexNearCenters(d.mesh.geometry, d.fullIndex, centers);
-      if (localIndex.count > 0) {
-        d.mesh.geometry.setIndex(localIndex);
-        d.mesh.geometry.disposeBoundsTree();
-        d.mesh.geometry.computeBoundsTree();
+      if (keepNeighbors.size > 0) {
+        const localIndex = filterIndexByLabels(d.fullIndex, d.state.labels, keepNeighbors);
+        if (localIndex.count > 0) {
+          d.mesh.geometry.setIndex(localIndex);
+          d.mesh.geometry.disposeBoundsTree();
+          d.mesh.geometry.computeBoundsTree();
+          // 左右邻牙用自然牙色显示（区别于分割彩虹色，突出生成牙冠的原始输入邻牙）
+          const arr = d.colors.array as Float32Array;
+          const idxArr = localIndex.array;
+          for (let k = 0; k < idxArr.length; k++) {
+            const v = idxArr[k] * 3;
+            arr[v] = 0.9;
+            arr[v + 1] = 0.87;
+            arr[v + 2] = 0.8;
+          }
+          d.colors.needsUpdate = true;
+        }
       }
       const combined = new THREE.Box3();
       for (const b of boxes) combined.union(b);
       const localCenter = combined.getCenter(new THREE.Vector3());
-      const localRadius = Math.max(combined.getSize(new THREE.Vector3()).length() * 0.5 + 8, 14);
+      const localRadius = Math.max(combined.getSize(new THREE.Vector3()).length() * 0.5 + 9, 14);
       frameBounds(scene, localCenter, localRadius, d.viewFrame);
     });
     return () => {
       cancelled = true;
     };
-  }, [ctx, loadedKey, overlays.localOnly, overlays.focusUrls, overlays.generatedUrls]);
+  }, [ctx, loadedKey, jaw, prepared, applySegColors, overlays.localOnly, overlays.focusUrls, overlays.generatedUrls, overlays.prepUrls]);
 
   const undo = useCallback(() => {
     const idx = data.current?.state.undo();

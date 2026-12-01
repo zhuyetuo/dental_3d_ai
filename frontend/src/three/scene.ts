@@ -249,7 +249,7 @@ export function frameCamera(ctx: SceneContext, geometry: THREE.BufferGeometry, f
 }
 
 /** 局部视图裁切半径（mm）：覆盖预备体、近远中邻牙、周边牙龈与对颌咬合牙。 */
-export const LOCAL_CROP_RADIUS_MM = 17.5;
+export const LOCAL_CROP_RADIUS_MM = 12.5;
 
 function pointWithinRadius(x: number, y: number, z: number, centers: THREE.Vector3[], r2: number): boolean {
   for (let i = 0; i < centers.length; i++) {
@@ -258,6 +258,23 @@ function pointWithinRadius(x: number, y: number, z: number, centers: THREE.Vecto
     if (dx * dx + dy * dy + dz * dz <= r2) return true;
   }
   return false;
+}
+
+/** 仅保留索引网格中顶点标签全部属于 keepLabels 的三角形（用于局部视图只保留左右邻牙）。 */
+export function filterIndexByLabels(
+  fullIndex: THREE.BufferAttribute,
+  labels: ArrayLike<number>,
+  keepLabels: Set<number>,
+): THREE.BufferAttribute {
+  const idx = fullIndex.array;
+  const kept: number[] = [];
+  for (let i = 0; i + 2 < idx.length; i += 3) {
+    const a = idx[i], b = idx[i + 1], c = idx[i + 2];
+    if (keepLabels.has(labels[a]) && keepLabels.has(labels[b]) && keepLabels.has(labels[c])) {
+      kept.push(a, b, c);
+    }
+  }
+  return new THREE.BufferAttribute(new Uint32Array(kept), 1);
 }
 
 /** 仅保留索引网格中位于 centers 半径 radius 内的三角形，返回新的索引属性（不改动顶点缓冲和标签）。 */
@@ -569,7 +586,7 @@ export function useOverlays(ctx: RefObject<SceneContext | null>, props: Overlays
     const sideMode: boolean = compare === "side";
     for (const url of prepUrls ?? []) {
       const fdiText = /prep_(\d+)\.stl/.exec(url)?.[1] ?? "";
-      const inPlace: boolean = hideArch || fitHeat || crownOpacity < 1 || section !== null || compare === "original";
+      const inPlace: boolean = hideArch || localOnly || fitHeat || crownOpacity < 1 || section !== null || compare === "original";
       if (!inPlace && !sideMode) continue;
       loadGeometry(url).then((geometry) => {
         if (cancelled) return;

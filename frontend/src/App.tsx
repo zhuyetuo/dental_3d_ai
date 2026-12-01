@@ -587,7 +587,7 @@ export function App() {
                           if (on) setIsolate(false);
                         }}
                       />
-                      局部视图（只看生成牙冠周边牙弓和对颌）
+                      局部输入视图（预备体 + 左右邻牙 + 对颌邻牙）
                     </label>
                     <label className="inline">
                       <input
@@ -798,9 +798,9 @@ export function App() {
                 setLocalOnly(on);
                 if (on) setIsolate(false);
               }}
-              title="全颌裁切为生成牙冠周边的局部牙弓、预备体和对颌，并自动拉近视角"
+              title="只显示输入给牙冠生成模型的局部数据：预备体、左右邻牙与对颌邻牙"
             >
-              局部视图：{localOnly ? "开" : "关"}
+              局部输入：{localOnly ? "开" : "关"}
             </button>
             <button
               type="button"
