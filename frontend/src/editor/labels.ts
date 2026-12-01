@@ -242,3 +242,149 @@ export function splitByPlane(
   if (!pos.length || !neg.length) return null;
   return makeChange(labels, pos.length <= neg.length ? pos : neg, newLabel);
 }
+
+export type SegCompare = "pred" | "gt" | "diff";
+
+export interface ToothSegMetric {
+  fdi: number;
+  iou: number;
+  dice: number;
+  fn: number;
+  fp: number;
+  gtCount: number;
+  predCount: number;
+  topConfusion: number | null;
+}
+
+export interface SegEval {
+  overallAcc: number;
+  toothAcc: number;
+  meanIoU: number;
+  meanDice: number;
+  wrongId: number;
+  missed: number;
+  extra: number;
+  perTooth: ToothSegMetric[];
+}
+
+/** 计算预测分割标签与原始标注（GT）的定量指标与逐牙误差（按 IoU 从低到高排序，便于定位优化点）。 */
+export function evaluateSegmentation(pred: Int32Array, gt: Int32Array): SegEval {
+  const n = Math.min(pred.length, gt.length);
+  let correct = 0;
+  let toothUnion = 0;
+  let toothCorrect = 0;
+  let wrongId = 0;
+  let missed = 0;
+  let extra = 0;
+
+  const tp = new Map<number, number>();
+  const gtCnt = new Map<number, number>();
+  const prCnt = new Map<number, number>();
+  const conf = new Map<number, Map<number, number>>();
+  const fdis = new Set<number>();
+
+  for (let i = 0; i < n; i++) {
+    const p = pred[i];
+    const g = gt[i];
+    if (p === g) correct++;
+    if (p > 0 || g > 0) {
+      toothUnion++;
+      if (p === g) toothCorrect++;
+    }
+    if (g > 0) {
+      fdis.add(g);
+      gtCnt.set(g, (gtCnt.get(g) ?? 0) + 1);
+    }
+    if (p > 0) {
+      fdis.add(p);
+      prCnt.set(p, (prCnt.get(p) ?? 0) + 1);
+    }
+    if (p === g) {
+      if (g > 0) tp.set(g, (tp.get(g) ?? 0) + 1);
+    } else if (g > 0 && p > 0) {
+      wrongId++;
+      let m = conf.get(g);
+      if (!m) {
+        m = new Map();
+        conf.set(g, m);
+      }
+      m.set(p, (m.get(p) ?? 0) + 1);
+    } else if (g > 0 && p === 0) {
+      missed++;
+      let m = conf.get(g);
+      if (!m) {
+        m = new Map();
+        conf.set(g, m);
+      }
+      m.set(0, (m.get(0) ?? 0) + 1);
+    } else if (g === 0 && p > 0) {
+      extra++;
+    }
+  }
+
+  const perTooth: ToothSegMetric[] = [];
+  let sumIoU = 0;
+  let sumDice = 0;
+  for (const fdi of fdis) {
+    const t = tp.get(fdi) ?? 0;
+    const gc = gtCnt.get(fdi) ?? 0;
+    const pc = prCnt.get(fdi) ?? 0;
+    const fn = gc - t;
+    const fp = pc - t;
+    const union = gc + pc - t;
+    const iou = union > 0 ? t / union : 1;
+    const dice = gc + pc > 0 ? (2 * t) / (gc + pc) : 1;
+    sumIoU += iou;
+    sumDice += dice;
+    let topConfusion: number | null = null;
+    let topCount = 0;
+    const cm = conf.get(fdi);
+    if (cm) {
+      for (const [k, v] of cm) {
+        if (v > topCount) {
+          topCount = v;
+          topConfusion = k;
+        }
+      }
+    }
+    perTooth.push({ fdi, iou, dice, fn, fp, gtCount: gc, predCount: pc, topConfusion });
+  }
+  perTooth.sort((a, b) => a.iou - b.iou);
+
+  return {
+    overallAcc: n > 0 ? correct / n : 1,
+    toothAcc: toothUnion > 0 ? toothCorrect / toothUnion : 1,
+    meanIoU: perTooth.length > 0 ? sumIoU / perTooth.length : 1,
+    meanDice: perTooth.length > 0 ? sumDice / perTooth.length : 1,
+    wrongId,
+    missed,
+    extra,
+    perTooth,
+  };
+}
+
+/** 差异高亮着色：正确为柔和灰/淡绿，牙号标错=亮红，漏分(真牙标成牙龈)=亮橙，误分(牙龈多标成牙)=亮紫。 */
+export function fillDiffColors(colors: Float32Array, pred: Int32Array, gt: Int32Array) {
+  const n = Math.min(pred.length, gt.length);
+  for (let i = 0; i < n; i++) {
+    const p = pred[i];
+    const g = gt[i];
+    let r: number, gr: number, b: number;
+    if (p === g) {
+      if (g === GUM) {
+        r = 0.78; gr = 0.73; b = 0.73;
+      } else {
+        r = 0.56; gr = 0.78; b = 0.66;
+      }
+    } else if (g > 0 && p > 0) {
+      r = 0.98; gr = 0.22; b = 0.19; // 牙号标错
+    } else if (g > 0 && p === 0) {
+      r = 1.0; gr = 0.58; b = 0.0; // 漏分 FN
+    } else {
+      r = 0.75; gr = 0.35; b = 0.95; // 误分 FP
+    }
+    colors[i * 3] = r;
+    colors[i * 3 + 1] = gr;
+    colors[i * 3 + 2] = b;
+  }
+}

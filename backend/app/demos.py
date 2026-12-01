@@ -108,6 +108,9 @@ def materialize(demo: dict, target_dir: Path) -> dict[str, str]:
     if demo.get("labels", True):
         save_labels(target_dir / "labels.json", labels, jaw, patient_id=stem)
         files["labels"] = "labels.json"
+    else:
+        save_labels(target_dir / "gt_labels.json", labels, jaw, patient_id=stem)
+        files["gt_labels"] = "gt_labels.json"
     if demo.get("antagonist"):  # 上下颌成对的示例：另一个颌原样当对颌（和主扫描咬合对齐）
         with gzip.open(_scan_dir(demo) / f"{demo['antagonist']}.obj.gz", "rb") as f:
             (target_dir / "antagonist.obj").write_bytes(f.read())
