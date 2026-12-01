@@ -34,7 +34,7 @@
 <a href="https://github.com/zhuyetuo/dental_3d_ai">代码仓库</a></div></nav>
 <div class="wrap">
   <header>
-    <div class="eyebrow">迭代历程 · 每轮训练 / 实验都记一条 · 更新于 2026-11-22</div>
+    <div class="eyebrow">迭代历程 · 每轮训练 / 实验都记一条 · 更新于 2026-12-01</div>
     <h1>来时路：每一轮试了什么、结果怎样</h1>
     <p class="lead">成功的、失败的都记。卡住的时候回头看：哪类改法有效、哪类总是白费，往往比再想一个新点子更有用。
     <span class="state ok">● 采用</span> <span class="state bad">● 没采用</span> <span class="state mid">● 部分 / 默认关闭</span></p>
@@ -65,6 +65,39 @@
       <button data-k="margin">颈缘线</button><button data-k="eval">评估</button><button data-k="web">网页 / 工程</button>
     </div>
     <div class="tl" id="tl">
+
+      <div class="ev ok" data-k="gen web"><div class="d">2026-12-01</div>
+        <h3>邻面掏凹、局部牙弓斜切、咬合面立体感与 CI 全面修复<span class="tag">牙冠生成</span><span class="tag">工程</span></h3>
+        <p>网页实看暴露并逐一修掉 4 个具体问题：
+        ① <b>左右邻面被掏凹（46 号右侧内凹 +0.92 mm）</b>：查出主因在 <code>prep_crown.py::_morph_outer</code> 把径向收口线性摊在整个 4.5–5.5 mm 高度上，高肩台邻面被一路吸凹；改成只在颈缘线上方 <code>1.5 mm</code> 穿龈轮廓带内 smoothstep 收口，46 号右侧立刻恢复饱满外凸（<code>+0.92 → −0.60 mm</code>）。
+        ② <b>局部牙弓斜切缺失（cf16-11387）</b>：邻接回缩时若接触点卡在颈缘低权重带（<code>rw &lt; 0.35</code>），迭代 24 次会把推力反复加到咬合面；加上低权重保护 + 温和回缩半径（<code>2.5 mm</code>）后，局部牙弓 3 例重算误差大幅回落（<code>11387: 0.558 → 0.299 mm</code>，<code>10570: 0.585 → 0.414 mm</code>，<code>10927: 0.176 mm</code>）。
+        ③ <b>咬合面窝沟偏浅、16 号体素路偏胖</b>：线上调低冗余二次平滑（<code>RADIAL_SMOOTH: 0.8 → 0.2</code>）、开启 <code>RADIAL_DETAIL_GAIN=1.25</code> 放大牙尖窝沟对比度；16/26 暂切到统一 9 通道残差流模型（Bite2Text 16/26 <code>ref_rmse 0.573 → 0.413</code>，如需技师厚实风格可在 <code>docker-compose.yml</code> 一行切回体素路）。
+        ④ <b>GitHub CI 纯 CPU 全绿</b>：<code>volumetric.py</code> 与 <code>rebuild.py</code> 补自动 CPU 回退，<code>prep_crown.py</code> 改为有 GPU 默认 <code>vol</code>、纯 CPU 默认 <code>0</code>，更新过严的旧接触单测容差。</p>
+        <p class="num">46 号右侧邻面：<s>内凹 +0.92 mm</s> → <b>外凸 −0.60 mm</b> · 局部牙弓 11387 误差 <s>0.558</s> → <b>0.299 mm</b> · 线上 3 示例全 0 颈缘外翻折 · 纯 CPU 单测 <b>ml 127 + backend 13 全过</b></p></div>
+
+      <div class="ev ok" data-k="gen"><div class="d">2026-12-01</div>
+        <h3>牙冠生成 5 组系统对照实验 + 60 人全量评分卡：9 通道残差直线流模型（方案 A）上线<span class="tag">牙冠生成</span></h3>
+        <p>在 V12.1 体积法基线上依次实现并跑完 5 组同条件成对评分卡对照：
+        ① <b>实验 1（重建后邻接精修 <code>PREP_POST_CONTACT=1</code>，不采用）</b>：无接触率 39%/36% → 28%/31%，但压进上升且 2 颗磨牙各多 1 处翻折（可打印 92% → 86%）。
+        ② <b>实验 2（体素路直通泊松等值面 <code>VOXEL_DIRECT=1</code>，不采用）</b>：快 8–12 秒且 11/11 零翻折，但 <code>ref_fossa_err</code> 退步（1.11 → 3.57 mm）。
+        ③ <b>实验 3 / 方案 A（<code>radial_exp3_dmrf.pt</code>，⭐上线）</b>：修复 <code>radial_diffusion.py::flow_sample</code> 漏接残差 <code>base</code> 的 bug，解锁 9 通道联合条件（邻牙+对颌+颈缘+D 形状）+ 残差 Rectified Flow + 高频细节损失（<code>--hf-weight 0.5</code>，25 轮）；推理关掉内缩肩台颈缘（<code>RADIAL_NO_MARGIN=1</code>）+ 低频锁 <code>0.6</code>。
+        ④ <b>实验 4 / 方案 B（<code>radial_exp4_tech.pt</code>，备用可切）</b>：在方案 A 上融合 9,510 例 CrownFusion 技师牙冠 + Bite2Text 微调 6 轮，<code>cf_val</code> 技师误差直降 <b>40%</b>（0.496 → 0.298 mm），60 人评分卡邻接全面更优（近中无接触 40%→36%、磨牙 22%/压进 4%），仅可打印略降（90% vs 93.5%）。
+        ⑤ <b>实验 5（端到端 3D 神经 SDF <code>sdf_crown.py</code>，原型验证）</b>：96³ 3D ResUNet 输入预备体/邻牙/对颌 EDT，0.05 秒直接输出 <code>watertight=True, euler=2</code> 的光滑流形网格（<code>val_near_l1 = 0.172 mm</code>，<code>val_vol_iou = 0.855</code>），10/11 可打印，但 96³ 无形状锚点在 16/26 上偏高压进，留待 128³ + 全牙位数据迭代。</p>
+        <p class="num">60 人 / 107 颗成对（方案 A vs V12.1 基线）：<code>ref_rmse</code> <s>0.417</s> → <b>0.408 mm</b>（<b>36 好 / 1 差</b>，前磨牙 0.411 → <b>0.396</b> <b>33 好 / 0 差</b>）· <code>ref_fossa_err</code> 1.035 → <b>0.987</b> · 前磨牙 <code>ref_cusp_err</code> 0.864 → <b>0.789</b> · 可打印 <b>93.5% (100/107)</b>、磨牙 <b>27/27 (100%)</b>、体素路 <b>11/11 (100%)</b></p></div>
+
+      <div class="ev ok" data-k="gen web"><div class="d">2026-11-30</div>
+        <h3>出口体积法重建（<code>PREP_REBUILD=vol</code>）上线：可打印通过率 9% → 94.4%，磨牙 27/27 零翻折<span class="tag">牙冠生成</span></h3>
+        <p>表面网格上修（保留带缝合 / 整面泊松再缝合）总有失败或弄坏的病例，按交接文档 §3.1.4 彻底改走<b>体积法</b>（<code>ml/dental_ai/generation/volumetric.py</code>）：
+        ① 局部牙坐标系 <code>0.06 mm</code> 体素网格上做 <b>GPU 三轴射线奇偶体素化</b>（多数表决，天然免疫表面翻边）；
+        ② 预备体表面光栅化并入 + GPU 精确可分离 3D EDT（0.1–0.2 秒）+ 极角颈缘底面 <code>z_floor(θ)</code> + 平滑 CSG 并集，按构造保证最小冠厚 ≥ 0.5 mm；
+        ③ 严格亏格 0（<code>euler == 2</code>）兼零等值面翻折的自适应平滑重试（<code>close_r / sigma_final</code> 逐级抬升）+ 低显存稀疏 GPU Surface Nets（峰值 &lt; 150 MB 显存，单调 2×2 鞍点消歧）；
+        ④ 向量化流形切口（剥除捏合点与耳三角形）+ 3–6 环单调弧长颈缘过渡 + 严格流形边翻转；统一 <code>far</code> 口径到实际颈缘 <code>crown_margin</code>。</p>
+        <p class="num">60 人 / 107 颗全量评分卡（vs 重建关）：可打印通过率 <s>9%</s> → <b>94.4% (101/107)</b> · 磨牙 <b>27/27 (100%)</b> · 体素路 <b>11/11 (100%)</b> · 水密/单块/厚度达标 <b>107/107 (100%)</b> · 颈缘外翻边中位 <b>0</b>（均值 0.2）· <code>ref_rmse</code> 0.433 → <b>0.418</b> · 0 重建失败</p></div>
+
+      <div class="ev no" data-k="gen"><div class="d">2026-11-30</div>
+        <h3>出口整面泊松重建再缝合（<code>PREP_REBUILD=full</code>）：通过率仅 9% → 14%，确认表面网格修补到达天花板<span class="tag">牙冠生成</span></h3>
+        <p>连颈缘带一起泊松重建，在颈缘线上方 0.15 mm 切开再用拉链式三角带接回原颈缘线，失败退回保留带缝合。20 人 35 颗评分卡上仅 22 颗整面成功，且 2 颗被弄坏出现负厚度（−0.77 / −0.39 mm）。据此放弃表面网格修补路线，全面转向体积法。</p>
+        <p class="num">20 人 / 35 颗：可打印 9% → 14% · 零翻边 9% → 17% · 2 颗负厚度退化（已默认关闭）</p></div>
 
       <div class="ev ok" data-k="gen web"><div class="d">2026-11-29</div>
         <h3>预备体牙冠邻面角翻边：邻接调整改成“整侧拉长”，46 号外表面翻边 130 → 85，压进邻牙的牙少了<span class="tag">牙冠生成</span></h3>
