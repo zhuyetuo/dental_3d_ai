@@ -220,26 +220,108 @@ export function computeArchViewFrame(geometry: THREE.BufferGeometry, labels?: Ar
   return { up, front };
 }
 
-/** 相机对准模型（有解剖坐标系 frame 时自动统一到前上方 45° 咬合视角）。 */
-export function frameCamera(ctx: SceneContext, geometry: THREE.BufferGeometry, frame?: ViewFrame) {
-  geometry.computeBoundingSphere();
-  const { center, radius } = geometry.boundingSphere!;
+/** 按包围球中心和半径对准相机（有解剖坐标系 frame 时自动统一到前上方 45° 咬合视角）。 */
+export function frameBounds(ctx: SceneContext, center: THREE.Vector3, radius: number, frame?: ViewFrame) {
+  const r = Math.max(radius, 5);
   ctx.controls.target.copy(center);
   if (frame) {
     ctx.camera.up.copy(frame.up);
     ctx.camera.position
       .copy(center)
-      .addScaledVector(frame.front, radius * 1.35)
-      .addScaledVector(frame.up, radius * 1.65);
+      .addScaledVector(frame.front, r * 1.35)
+      .addScaledVector(frame.up, r * 1.65);
     ctx.light.position
       .copy(center)
-      .addScaledVector(frame.front, radius * 1.8)
-      .addScaledVector(frame.up, radius * 3.0);
+      .addScaledVector(frame.front, r * 1.8)
+      .addScaledVector(frame.up, r * 3.0);
   } else {
     ctx.camera.up.set(0, 0, 1);
-    ctx.camera.position.copy(center).add(new THREE.Vector3(0, -radius * 1.6, radius * 1.6));
+    ctx.camera.position.copy(center).add(new THREE.Vector3(0, -r * 1.6, r * 1.6));
   }
   ctx.controls.update();
+}
+
+/** 相机对准模型（有解剖坐标系 frame 时自动统一到前上方 45° 咬合视角）。 */
+export function frameCamera(ctx: SceneContext, geometry: THREE.BufferGeometry, frame?: ViewFrame) {
+  geometry.computeBoundingSphere();
+  const { center, radius } = geometry.boundingSphere!;
+  frameBounds(ctx, center, radius, frame);
+}
+
+/** 局部视图裁切半径（mm）：覆盖预备体、近远中邻牙、周边牙龈与对颌咬合牙。 */
+export const LOCAL_CROP_RADIUS_MM = 17.5;
+
+function pointWithinRadius(x: number, y: number, z: number, centers: THREE.Vector3[], r2: number): boolean {
+  for (let i = 0; i < centers.length; i++) {
+    const c = centers[i];
+    const dx = x - c.x, dy = y - c.y, dz = z - c.z;
+    if (dx * dx + dy * dy + dz * dz <= r2) return true;
+  }
+  return false;
+}
+
+/** 仅保留索引网格中位于 centers 半径 radius 内的三角形，返回新的索引属性（不改动顶点缓冲和标签）。 */
+export function filterIndexNearCenters(
+  geometry: THREE.BufferGeometry,
+  fullIndex: THREE.BufferAttribute,
+  centers: THREE.Vector3[],
+  radius = LOCAL_CROP_RADIUS_MM,
+): THREE.BufferAttribute {
+  const pos = geometry.getAttribute("position");
+  const idx = fullIndex.array;
+  const r2 = radius * radius;
+  const kept: number[] = [];
+  for (let i = 0; i + 2 < idx.length; i += 3) {
+    const a = idx[i], b = idx[i + 1], c = idx[i + 2];
+    if (
+      pointWithinRadius(pos.getX(a), pos.getY(a), pos.getZ(a), centers, r2) &&
+      pointWithinRadius(pos.getX(b), pos.getY(b), pos.getZ(b), centers, r2) &&
+      pointWithinRadius(pos.getX(c), pos.getY(c), pos.getZ(c), centers, r2)
+    ) {
+      kept.push(a, b, c);
+    }
+  }
+  return new THREE.BufferAttribute(new Uint32Array(kept), 1);
+}
+
+/** 裁切任意网格（支持 indexed PLY 和 non-indexed STL），只保留靠近 centers 的局部三角形。 */
+export function filterGeometryNearCenters(
+  geometry: THREE.BufferGeometry,
+  centers: THREE.Vector3[],
+  radius = LOCAL_CROP_RADIUS_MM,
+): THREE.BufferGeometry {
+  if (!centers.length) return geometry;
+  if (geometry.index) {
+    const localIdx = filterIndexNearCenters(geometry, geometry.index, centers, radius);
+    if (localIdx.count === 0) return geometry;
+    const out = geometry.clone();
+    out.setIndex(localIdx);
+    out.computeBoundingBox();
+    out.computeBoundingSphere();
+    return out;
+  }
+  const pos = geometry.getAttribute("position");
+  const r2 = radius * radius;
+  const kept: number[] = [];
+  for (let i = 0; i + 2 < pos.count; i += 3) {
+    const ax = pos.getX(i), ay = pos.getY(i), az = pos.getZ(i);
+    const bx = pos.getX(i + 1), by = pos.getY(i + 1), bz = pos.getZ(i + 1);
+    const cx = pos.getX(i + 2), cy = pos.getY(i + 2), cz = pos.getZ(i + 2);
+    if (
+      pointWithinRadius(ax, ay, az, centers, r2) &&
+      pointWithinRadius(bx, by, bz, centers, r2) &&
+      pointWithinRadius(cx, cy, cz, centers, r2)
+    ) {
+      kept.push(ax, ay, az, bx, by, bz, cx, cy, cz);
+    }
+  }
+  if (!kept.length) return geometry;
+  const out = new THREE.BufferGeometry();
+  out.setAttribute("position", new THREE.Float32BufferAttribute(kept, 3));
+  out.computeVertexNormals();
+  out.computeBoundingBox();
+  out.computeBoundingSphere();
+  return out;
 }
 
 export type Compare = "off" | "overlay" | "heat" | "original" | "side";
@@ -260,6 +342,10 @@ export interface Overlays {
   showTags?: boolean;
   /** 只看生成的牙（和原始牙）：牙弓、对颌都藏起来 */
   isolate?: boolean;
+  /** 局部视图：只显示生成牙冠周边的局部牙弓、预备体和对颌（隐藏远处牙齿） */
+  localOnly?: boolean;
+  /** 局部视图的中心参考网格（通常是所有生成的牙冠 STL，即使隐藏生成牙冠时也能保持局部裁切） */
+  focusUrls?: string[];
   /** 预备体（颈缘线以内的预备体表面，prep_<牙号>.stl）：牙弓藏起来时单独显示，并排时原始牙下面也放一份 */
   prepUrls?: string[];
   /** 牙冠不透明度（1 = 实心；调低能透过牙冠看预备体） */
@@ -409,6 +495,8 @@ export function useOverlays(ctx: RefObject<SceneContext | null>, props: Overlays
   const compare = props.compare ?? "off";
   const showTags = props.showTags ?? true;
   const isolate = props.isolate ?? false;
+  const localOnly = props.localOnly ?? false;
+  const focusUrls = props.focusUrls;
   const sideGap = props.sideGap ?? 3;
   const prepUrls = props.prepUrls;
   const crownOpacity = props.crownOpacity ?? 1;
@@ -536,31 +624,63 @@ export function useOverlays(ctx: RefObject<SceneContext | null>, props: Overlays
         });
       }
     }
+    const focusList = (focusUrls && focusUrls.length > 0) ? focusUrls : generatedUrls;
+    const localCentersPromise: Promise<THREE.Vector3[]> | null =
+      localOnly && focusList.length > 0
+        ? Promise.all(
+            focusList.map((url) =>
+              loadGeometry(url).then((g) => {
+                g.computeBoundingBox();
+                return g.boundingBox!.getCenter(new THREE.Vector3());
+              }),
+            ),
+          )
+        : null;
+
     if (antagonistUrl && antagonistOpacity > 0 && !hideArch) {
-      // 对颌：半透明，不参与拾取，只用来看生成的牙冠和它的咬合关系
-      loadGeometry(antagonistUrl).then((geometry) => {
-        if (cancelled) return;
-        geometry.computeVertexNormals();
-        const material = new THREE.MeshStandardMaterial({
-          color: 0xd5dde8, roughness: 0.6, side: THREE.DoubleSide,
-          transparent: antagonistOpacity < 1, opacity: antagonistOpacity, depthWrite: antagonistOpacity >= 1,
-        });
-        const mesh = new THREE.Mesh(geometry, material);
-        mesh.userData = { antagonist: true };
-        mesh.raycast = () => {};
-        group.add(mesh);
-      });
+      // 对颌：半透明，不参与拾取，只用来看生成的牙冠和它的咬合关系；局部视图下自动裁切到生成牙冠周边
+      Promise.all([loadGeometry(antagonistUrl), localCentersPromise ?? Promise.resolve<THREE.Vector3[]>([])]).then(
+        ([rawGeometry, centers]) => {
+          if (cancelled) return;
+          const geometry = centers.length > 0 ? filterGeometryNearCenters(rawGeometry, centers) : rawGeometry;
+          geometry.computeVertexNormals();
+          const material = new THREE.MeshStandardMaterial({
+            color: 0xd5dde8, roughness: 0.6, side: THREE.DoubleSide,
+            transparent: antagonistOpacity < 1, opacity: antagonistOpacity, depthWrite: antagonistOpacity >= 1,
+          });
+          const mesh = new THREE.Mesh(geometry, material);
+          mesh.userData = { antagonist: true };
+          mesh.raycast = () => {};
+          group.add(mesh);
+        },
+      );
     }
     if (showCervical && cervicalLines) {
-      const material = new THREE.LineBasicMaterial({ color: 0xffeb3b });
-      for (const pts of Object.values(cervicalLines)) {
-        const geometry = new THREE.BufferGeometry().setFromPoints(pts.map(([x, y, z]) => new THREE.Vector3(x, y, z)));
-        group.add(new THREE.LineLoop(geometry, material));
+      const addCervicals = (centers: THREE.Vector3[]) => {
+        if (cancelled) return;
+        const material = new THREE.LineBasicMaterial({ color: 0xffeb3b });
+        const r2 = LOCAL_CROP_RADIUS_MM * LOCAL_CROP_RADIUS_MM;
+        for (const pts of Object.values(cervicalLines)) {
+          if (centers.length > 0 && pts.length > 0) {
+            let sx = 0, sy = 0, sz = 0;
+            for (const [x, y, z] of pts) {
+              sx += x; sy += y; sz += z;
+            }
+            if (!pointWithinRadius(sx / pts.length, sy / pts.length, sz / pts.length, centers, r2)) continue;
+          }
+          const geometry = new THREE.BufferGeometry().setFromPoints(pts.map(([x, y, z]) => new THREE.Vector3(x, y, z)));
+          group.add(new THREE.LineLoop(geometry, material));
+        }
+      };
+      if (localCentersPromise) {
+        localCentersPromise.then(addCervicals);
+      } else {
+        addCervicals([]);
       }
     }
     return () => {
       cancelled = true;
     };
-  }, [ctx, generatedUrls, cervicalLines, showCervical, antagonistUrl, antagonistOpacity, originalUrls, compare, showTags, isolate, sideGap,
-      prepUrls, crownOpacity, fitHeat, section]);
+  }, [ctx, generatedUrls, cervicalLines, showCervical, antagonistUrl, antagonistOpacity, originalUrls, compare, showTags, isolate,
+      localOnly, focusUrls, sideGap, prepUrls, crownOpacity, fitHeat, section]);
 }

@@ -39,6 +39,7 @@ export function App() {
   const [section, setSection] = useState<number | null>(null);
   const [showTags, setShowTags] = useState(true);
   const [isolate, setIsolate] = useState(false);
+  const [localOnly, setLocalOnly] = useState(false);
   const [showGenerated, setShowGenerated] = useState(true);
   /** 第 2 步里勾选的、要生成的缺失牙 */
   const [pick, setPick] = useState<Set<number>>(new Set());
@@ -526,7 +527,27 @@ export function App() {
                       显示“生成 牙号”标签
                     </label>
                     <label className="inline">
-                      <input type="checkbox" checked={isolate} onChange={(e) => setIsolate(e.target.checked)} />
+                      <input
+                        type="checkbox"
+                        checked={localOnly}
+                        onChange={(e) => {
+                          const on = e.target.checked;
+                          setLocalOnly(on);
+                          if (on) setIsolate(false);
+                        }}
+                      />
+                      局部视图（只看生成牙冠周边牙弓和对颌）
+                    </label>
+                    <label className="inline">
+                      <input
+                        type="checkbox"
+                        checked={isolate}
+                        onChange={(e) => {
+                          const on = e.target.checked;
+                          setIsolate(on);
+                          if (on) setLocalOnly(false);
+                        }}
+                      />
                       只看生成的牙（隐藏牙弓和对颌）
                     </label>
                   </>
@@ -669,6 +690,8 @@ export function App() {
             onSetPrepared={setPrepared}
             onSaveTransform={saveTransform}
             generatedUrls={showGenerated ? generatedUrls : []}
+            focusUrls={generatedUrls}
+            localOnly={localOnly}
             cervicalLines={cervical}
             showCervical={showCervical}
             antagonistUrl={current.files.antagonist ? api.fileUrl(current.id, current.files.antagonist) : undefined}
@@ -701,7 +724,40 @@ export function App() {
                 对颌：{antagonistOpacity === 0 ? "隐藏" : antagonistOpacity < 1 ? "半透明" : "不透明"}
               </button>
             )}
-            <button type="button" className={isolate ? "on" : ""} onClick={() => setIsolate(!isolate)} title="隐藏牙弓和对颌，只留生成的牙">
+            <button
+              type="button"
+              className={localOnly ? "on" : ""}
+              onClick={() => {
+                const on = !localOnly;
+                setLocalOnly(on);
+                if (on) setIsolate(false);
+              }}
+              title="全颌裁切为生成牙冠周边的局部牙弓、预备体和对颌，并自动拉近视角"
+            >
+              局部视图：{localOnly ? "开" : "关"}
+            </button>
+            <button
+              type="button"
+              className={!showGenerated ? "on" : ""}
+              onClick={() => {
+                const hide = showGenerated;
+                setShowGenerated(!hide);
+                if (hide) setIsolate(false);
+              }}
+              title="隐藏生成的牙冠，直接查看原始口扫和预备体"
+            >
+              生成牙：{showGenerated ? "显示" : "隐藏"}
+            </button>
+            <button
+              type="button"
+              className={isolate ? "on" : ""}
+              onClick={() => {
+                const on = !isolate;
+                setIsolate(on);
+                if (on) setLocalOnly(false);
+              }}
+              title="隐藏牙弓和对颌，只留生成的牙"
+            >
               只看生成牙：{isolate ? "开" : "关"}
             </button>
             {prepUrls.length > 0 && (

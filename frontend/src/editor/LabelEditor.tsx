@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import * as THREE from "three";
 import { TransformControls } from "three/examples/jsm/controls/TransformControls.js";
 import { acceleratedRaycast, computeBoundsTree, disposeBoundsTree } from "three-mesh-bvh";
-import { computeArchViewFrame, frameCamera, loadGeometry, Overlays, useOverlays, useScene } from "../three/scene";
+import { computeArchViewFrame, filterIndexNearCenters, frameBounds, frameCamera, loadGeometry, Overlays, useOverlays, useScene, ViewFrame } from "../three/scene";
 import {
   Adjacency,
   buildAdjacency,
@@ -66,6 +66,8 @@ interface Loaded {
   colors: THREE.BufferAttribute;
   positions: ArrayLike<number>;
   state: LabelState;
+  fullIndex: THREE.BufferAttribute;
+  viewFrame?: ViewFrame;
   adjacency?: Adjacency;
 }
 
@@ -160,8 +162,16 @@ export function LabelEditor({
         ring.visible = false;
         scene.content.add(ring);
         cursor.current = ring;
-        frameCamera(scene, geometry, computeArchViewFrame(geometry, state.labels));
-        data.current = { mesh, colors, positions: geometry.getAttribute("position").array, state };
+        const viewFrame = computeArchViewFrame(geometry, state.labels);
+        frameCamera(scene, geometry, viewFrame);
+        data.current = {
+          mesh,
+          colors,
+          positions: geometry.getAttribute("position").array,
+          state,
+          fullIndex: geometry.index,
+          viewFrame,
+        };
         refresh();
         setLoadedKey((k) => k + 1);
       })
@@ -178,6 +188,49 @@ export function LabelEditor({
       data.current = null;
     };
   }, [ctx, plyUrl, labelsUrl, refresh]);
+
+  // 局部视图：只保留生成牙冠周边的局部牙弓三角形，并自动拉近视角；关闭时恢复全颌
+  useEffect(() => {
+    const scene = ctx.current;
+    const d = data.current;
+    if (!scene || !d) return;
+    const urls = (overlays.focusUrls && overlays.focusUrls.length > 0) ? overlays.focusUrls : overlays.generatedUrls;
+    if (!overlays.localOnly || urls.length === 0) {
+      if (d.mesh.geometry.index !== d.fullIndex) {
+        d.mesh.geometry.setIndex(d.fullIndex);
+        d.mesh.geometry.disposeBoundsTree();
+        d.mesh.geometry.computeBoundsTree();
+        frameCamera(scene, d.mesh.geometry, d.viewFrame);
+      }
+      return;
+    }
+    let cancelled = false;
+    Promise.all(
+      urls.map((url) =>
+        loadGeometry(url).then((g) => {
+          g.computeBoundingBox();
+          return g.boundingBox!.clone();
+        }),
+      ),
+    ).then((boxes) => {
+      if (cancelled || data.current !== d) return;
+      const centers = boxes.map((b) => b.getCenter(new THREE.Vector3()));
+      const localIndex = filterIndexNearCenters(d.mesh.geometry, d.fullIndex, centers);
+      if (localIndex.count > 0) {
+        d.mesh.geometry.setIndex(localIndex);
+        d.mesh.geometry.disposeBoundsTree();
+        d.mesh.geometry.computeBoundsTree();
+      }
+      const combined = new THREE.Box3();
+      for (const b of boxes) combined.union(b);
+      const localCenter = combined.getCenter(new THREE.Vector3());
+      const localRadius = Math.max(combined.getSize(new THREE.Vector3()).length() * 0.5 + 8, 14);
+      frameBounds(scene, localCenter, localRadius, d.viewFrame);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [ctx, loadedKey, overlays.localOnly, overlays.focusUrls, overlays.generatedUrls]);
 
   const undo = useCallback(() => {
     const idx = data.current?.state.undo();
