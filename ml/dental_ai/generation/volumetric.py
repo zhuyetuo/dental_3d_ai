@@ -222,6 +222,35 @@ def _sdf_from_occ_gpu(occ: np.ndarray, h: float, sigma: float = 0.7, device: str
     return phi
 
 
+_EXACT_CACHE: dict = {}
+
+
+def _exact_samples(tris: np.ndarray, h: float):
+    """三角形上的密采样点、所在面的法向和 KD 树；同一组三角形（闭运算的几次重试）只建一次。"""
+    tris = np.asarray(tris, float)
+    import hashlib
+
+    key = (hashlib.sha1(np.ascontiguousarray(tris).tobytes()).hexdigest(), float(h))  # 按内容（几十 MB 也只要几十毫秒）
+    if _EXACT_CACHE.get("k") == key:
+        return _EXACT_CACHE["v"]
+    cr = np.cross(tris[:, 1] - tris[:, 0], tris[:, 2] - tris[:, 0])
+    area2 = np.linalg.norm(cr, axis=1)
+    ok = area2 > 1e-12
+    tris, cr, area2 = tris[ok], cr[ok], area2[ok]
+    nrm = cr / area2[:, None]
+    total = float(area2.sum() * 0.5)
+    n = int(np.clip(total / (0.3 * h) ** 2, 300_000, 2_500_000))
+    rng = np.random.default_rng(0)
+    fi = rng.choice(len(tris), size=n, p=area2 / area2.sum())
+    r1 = np.sqrt(rng.random(n))
+    r2 = rng.random(n)
+    pts = tris[fi, 0] * (1 - r1)[:, None] + tris[fi, 1] * (r1 * (1 - r2))[:, None] + tris[fi, 2] * (r1 * r2)[:, None]
+    v = (pts, nrm[fi], cKDTree(pts))
+    _EXACT_CACHE.clear()
+    _EXACT_CACHE.update(k=key, v=v)
+    return v
+
+
 def _refine_sdf_exact(phi, tris: np.ndarray, origin: np.ndarray, h: float, band_vox: float = 4.0, tol_vox: float = 1.0):
     """零面附近 ±band 内把 EDT 距离换成到三角形面片的点到平面距离（符号仍按占据场）。
 
@@ -237,31 +266,46 @@ def _refine_sdf_exact(phi, tris: np.ndarray, origin: np.ndarray, h: float, band_
     idx = sel.nonzero(as_tuple=False)
     if not len(idx):
         return phi, 0.0
-    tris = np.asarray(tris, float)
-    cr = np.cross(tris[:, 1] - tris[:, 0], tris[:, 2] - tris[:, 0])
-    area2 = np.linalg.norm(cr, axis=1)
-    ok = area2 > 1e-12
-    tris, cr, area2 = tris[ok], cr[ok], area2[ok]
-    nrm = cr / area2[:, None]
-    total = float(area2.sum() * 0.5)
-    n = int(np.clip(total / (0.3 * h) ** 2, 300_000, 2_500_000))
-    rng = np.random.default_rng(0)
-    fi = rng.choice(len(tris), size=n, p=area2 / area2.sum())
-    r1 = np.sqrt(rng.random(n))
-    r2 = rng.random(n)
-    pts = tris[fi, 0] * (1 - r1)[:, None] + tris[fi, 1] * (r1 * (1 - r2))[:, None] + tris[fi, 2] * (r1 * r2)[:, None]
+    pts, pnrm, tree = _exact_samples(tris, h)
     q = idx.double().cpu().numpy() * h + np.asarray(origin, float)[None]
-    dd, ii = cKDTree(pts).query(q, k=6, workers=-1)
-    pp = np.abs(((q[:, None, :] - pts[ii]) * nrm[fi[ii]]).sum(-1))
-    w = 1.0 / (dd + 0.1 * h)
-    d = np.minimum((pp * w).sum(1) / w.sum(1), dd[:, 0])
+    # 超过 band + tol 的距离反正用不上（和 EDT 差太多会被拒），限定查询半径，远处的格子不用在树里找
+    dd, ii = tree.query(q, k=6, workers=-1, distance_upper_bound=(band_vox + tol_vox + 0.5) * h)
+    miss = ~np.isfinite(dd)
+    ii = np.where(miss, 0, ii)
+    pp = np.abs(((q[:, None, :] - pts[ii]) * pnrm[ii]).sum(-1))
+    w = np.where(miss, 0.0, 1.0 / (np.where(miss, 1.0, dd) + 0.1 * h))
+    wsum = w.sum(1)
+    d = np.where(wsum > 0, np.minimum((pp * w).sum(1) / np.maximum(wsum, 1e-12), np.where(miss[:, 0], np.inf, dd[:, 0])), np.inf)
     old = phi[sel]
     d_t = torch.as_tensor(d, dtype=old.dtype, device=old.device)
-    good = (d_t - old.abs()).abs() < tol_vox * h
+    good = torch.isfinite(d_t) & ((d_t - old.abs()).abs() < tol_vox * h)
     new = torch.where(good, torch.where(old < 0, -d_t, d_t), old)
     out = phi.clone()
     out[sel] = new
     return out, round(float(good.float().mean()), 3)
+
+
+def _binary_closing_gpu(occ: np.ndarray, iterations: int) -> np.ndarray:
+    """和 scipy.ndimage.binary_closing(occ, iterations=n) 一样（6 邻域结构元、边界外当 0），在 GPU 上做。
+    CPU 版在 230³ 的格子上闭运算 7 次要几十秒（16 号示例等值面这一步 85 s 的大头）。"""
+    import torch
+    import torch.nn.functional as F
+
+    dev = _resolve_device("cuda")
+    k = torch.zeros((1, 1, 3, 3, 3), dtype=torch.float16 if dev == "cuda" else torch.float32, device=dev)
+    k[0, 0, 1, 1, :] = 1
+    k[0, 0, 1, :, 1] = 1
+    k[0, 0, :, 1, 1] = 1
+    x = torch.as_tensor(occ, device=dev)[None, None].to(k.dtype)
+
+    def dil(t, pad_value):
+        return (F.conv3d(F.pad(t, (1, 1, 1, 1, 1, 1), value=pad_value), k) > 0.5).to(k.dtype)
+
+    for _ in range(iterations):
+        x = dil(x, 0.0)
+    for _ in range(iterations):  # 腐蚀 = 补集膨胀的补集；scipy 腐蚀时边界外当 0，补集里就是 1
+        x = 1.0 - dil(1.0 - x, 1.0)
+    return (x[0, 0] > 0.5).cpu().numpy()
 
 
 def _margin_dist_gpu(origin: np.ndarray, h: float, shape: tuple[int, int, int], margin_pts: np.ndarray, device: str = "cuda"):
@@ -1184,8 +1228,21 @@ def rebuild_volume(
             close_used = 0
             occ_union_base = None
             best_cand = None
+            parts_t = []
+            info["t_iso_parts"] = parts_t
+
+            def _tick(d, name, t_prev):  # 等值面这一步各小步耗时（GPU 先同步再计时）
+                if torch.cuda.is_available():
+                    torch.cuda.synchronize()
+                now = time.time()
+                d[name] = round(now - t_prev, 2)
+                return now
+
             for close_r, sf in ((0, sigma_final), (1, 0.85), (2, 1.05), (4, 1.25), (7, 1.5)):
                 close_used = close_r
+                tp = {"c": close_r}
+                parts_t.append(tp)
+                tt = time.time()
                 if close_r == 0:
                     if exact:
                         phi_outer, info["exact_outer"] = _refine_sdf_exact(_sdf_from_occ_gpu(occ_outer_raw, h, sigma=0.0), outer_tris, origin, h)
@@ -1198,8 +1255,11 @@ def rebuild_volume(
                 else:
                     if occ_union_base is None:
                         occ_union_base = occ_outer_raw | (phi_shell.cpu().numpy() < 0.0)
-                    occ_c = ndimage.binary_closing(occ_union_base, iterations=close_r)
+                    occ_c = (_binary_closing_gpu(occ_union_base, close_r) if os.environ.get("REBUILD_CLOSE_GPU", "1") == "1"
+                             else ndimage.binary_closing(occ_union_base, iterations=close_r))
+                    tt = _tick(tp, "close", tt)
                     occ_c = ndimage.binary_fill_holes(occ_c)
+                    tt = _tick(tp, "fill", tt)
                     if exact:  # 闭运算填掉的地方和原网格差得多，自动保留 EDT
                         phi_c, _ = _refine_sdf_exact(_sdf_from_occ_gpu(occ_c, h, sigma=0.0), outer_tris, origin, h)
                         phi_c = _gaussian3d_gpu(phi_c, max(sigma_exact, 0.5)) - iso_bias
@@ -1209,6 +1269,7 @@ def rebuild_volume(
                     phi_final = phi_shell * (1.0 - hk) + phi_c * hk - smooth_k * hk * (1.0 - hk)
                     del occ_c, phi_c, hk
 
+                tt = _tick(tp, "sdf", tt)
                 # 邻接：拉到邻牙（多拉 over mm 抵消后面的平滑），再把越过邻牙的部分切掉
                 over = float(os.environ.get("REBUILD_CONTACT_OVER", "0.08"))
                 pen = -float(contact_target)
@@ -1245,24 +1306,33 @@ def rebuild_volume(
                 phi_final[:, -2:, :] = 1.0
                 phi_final[:, :, :2] = 1.0
                 phi_final[:, :, -2:] = 1.0
+                tt = _tick(tp, "contact", tt)
 
                 phi_clean = _resolve_saddles_gpu(phi_final)
+                tt = _tick(tp, "saddle", tt)
                 cand = _surface_nets_rect(phi_clean, origin, h)
+                tt = _tick(tp, "sn", tt)
                 parts = cand.split(only_watertight=False) if len(cand.faces) else []
                 cand = max(parts, key=lambda p: len(p.faces)) if parts else trimesh.Trimesh()
+                tt = _tick(tp, "split", tt)
                 kind = "sn"
                 if not _is_strict_manifold_closed(cand):
                     kind = "mt"
                     cand = marching_tetrahedra_gpu(phi_final, origin, h)
                     parts = cand.split(only_watertight=False) if len(cand.faces) else []
                     cand = max(parts, key=lambda p: len(p.faces)) if parts else trimesh.Trimesh()
+                tt = _tick(tp, "mt", tt)
                 del phi_final, phi_clean
                 if len(cand.faces) >= 20:
                     if taubin_iters > 0:
                         _taubin(cand, iters=taubin_iters)
+                    tt = _tick(tp, "taubin", tt)
                     _local_laplacian_folds(cand, np.ones(len(cand.vertices), bool), rounds=10, ring=2, iters=4)
+                    tt = _tick(tp, "unfold", tt)
                     nf = len(_fast_fold_edges(np.asarray(cand.vertices, float), np.asarray(cand.faces), cand.face_adjacency))
                     eul = int(cand.euler_number)
+                    tt = _tick(tp, "check", tt)
+                    tp["euler"], tp["folds"] = eul, nf
                     score = (0 if eul == 2 else 1, nf)
                     if best_cand is None or score < best_cand[0]:
                         best_cand = (score, cand, kind, close_r)

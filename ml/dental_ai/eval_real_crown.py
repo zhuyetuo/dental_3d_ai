@@ -37,6 +37,34 @@ VIEWS = {  # 名字: (看的方向 = 从这个方向看过去，屏幕“上”�
     "斜近中": ((0.7071, -0.7071, 0), (0.7071, 0.7071, 0)),
     "斜远中": ((-0.7071, -0.7071, 0), (-0.7071, 0.7071, 0)),
 }
+SCORE_VER = "2"  # 打分口径变了就改，缓存（每例 score_cache.json）随之失效
+
+
+def nearest(query: np.ndarray, ref: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """最近点（距离, 下标）。有 GPU 用 torch 分块算（矩阵乘法找候选、再用差向量算精确距离），没有就多核 KD 树。
+    原来单线程 cKDTree：牙冠 20 万面中心对预备体 30 万点要 38 s（一例打分 45 s 里的大头）。"""
+    query = np.asarray(query, np.float64)
+    ref = np.asarray(ref, np.float64)
+    try:
+        import torch
+
+        if not torch.cuda.is_available() or os.environ.get("EVAL_GPU", "1") != "1":
+            raise ImportError
+    except ImportError:
+        return cKDTree(ref).query(query, workers=-1)
+    c = ref.mean(0)
+    R = torch.as_tensor(ref - c, dtype=torch.float32, device="cuda")
+    r2 = (R * R).sum(1)
+    out_i = torch.empty(len(query), dtype=torch.long, device="cuda")
+    Q = torch.as_tensor(query - c, dtype=torch.float32, device="cuda")
+    step = max(256, int(2.5e8 // max(len(ref), 1)))
+    for s in range(0, len(query), step):
+        q = Q[s:s + step]
+        d2 = r2[None, :] - 2.0 * (q @ R.T)  # |q|² 每行一样，不影响 argmin
+        out_i[s:s + step] = d2.argmin(1)
+    idx = out_i.cpu().numpy()
+    d = np.linalg.norm(query - ref[idx], axis=1)
+    return d, idx
 
 
 def _cases(data: Path, split: str, n: int, start: int = 0):
@@ -220,7 +248,7 @@ def outer_part(crown: trimesh.Trimesh, prep: trimesh.Trimesh, tol: float = 0.3) 
     # 预备体法向统一朝外（朝远离预备体中心的一侧占多数）
     if ((np.asarray(ps) - np.asarray(prep.vertices).mean(0)) * pn).sum(1).mean() < 0:
         pn = -pn
-    d, j = cKDTree(np.asarray(ps)).query(crown.triangles_center)
+    d, j = nearest(crown.triangles_center, ps)
     inner = (d < tol) & ((np.asarray(crown.face_normals) * pn[j]).sum(1) < 0)
     return crown.submesh([np.flatnonzero(~inner)], append=True)
 
@@ -340,8 +368,8 @@ def section_metrics(gen_m, tech_m, n_xz: int = 15, n_y: int = 6) -> dict:
             if len(pg) < 10 or len(pt) < 10:
                 res[ax].append(np.nan)
                 continue
-            dg = cKDTree(pt).query(pg)[0]
-            dt = cKDTree(pg).query(pt)[0]
+            dg = nearest(pg, pt)[0]
+            dt = nearest(pt, pg)[0]
             res[ax].append(float((dg.mean() + dt.mean()) / 2))
             if ax != "y":
                 hc = np.eye(3)[2 if ax == "x" else 0]  # 剖面里的水平方向
@@ -365,11 +393,52 @@ def section_metrics(gen_m, tech_m, n_xz: int = 15, n_y: int = 6) -> dict:
     return out
 
 
+def _score_key(run: Path, cid: str) -> str:
+    """缓存键：牙冠文件和 info.json 的内容 + 打分口径版本 + 裁剪开关。"""
+    import hashlib
+
+    h = hashlib.sha1(f"{SCORE_VER}|{os.environ.get('EVAL_CROP', '1')}".encode())
+    for n in ("crown.stl", "crown.ply", "info.json"):
+        p = run / cid / n
+        if p.exists():
+            h.update(n.encode())
+            h.update(p.read_bytes())
+    return h.hexdigest()
+
+
 def score_case(data: Path, split: str, run: Path, cid: str) -> dict | None:
+    cache = run / cid / "score_cache.json"
+    key = None
+    if os.environ.get("EVAL_CACHE", "1") == "1" and (run / cid / "info.json").exists():
+        key = _score_key(run, cid)
+        try:
+            c = json.loads(cache.read_text())
+            if c.get("key") == key:
+                return c["row"]
+        except (OSError, ValueError, KeyError):
+            pass
     try:
-        return _score_case(data, split, run, cid)
+        row = _score_case(data, split, run, cid)
     except Exception as exc:  # noqa: BLE001
         return {"case": cid, "ok": False, "error": f"打分出错 {type(exc).__name__}: {exc}"[:200]}
+    if key and row is not None and row.get("ok"):
+        try:
+            cache.write_text(json.dumps({"key": key, "row": row}, ensure_ascii=False, default=float))
+        except OSError:
+            pass
+    return row
+
+
+def _limit_threads(n: int) -> None:
+    """每个打分进程只用 n 个线程（不限的话每个进程开满 64 个，4 个进程互相抢，一半时间耗在内核里）。"""
+    for k in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
+        os.environ[k] = str(n)
+    try:
+        import torch
+
+        torch.set_num_threads(n)
+    except ImportError:
+        pass
 
 
 def _score_case(data: Path, split: str, run: Path, cid: str) -> dict | None:
@@ -393,7 +462,7 @@ def _score_case(data: Path, split: str, run: Path, cid: str) -> dict | None:
     sec = section_metrics(g, tech)
     pg = np.asarray(trimesh.sample.sample_surface(g, 30000, seed=0)[0])
     pt = np.asarray(trimesh.sample.sample_surface(tech, 30000, seed=0)[0])
-    cd = float((cKDTree(pt).query(pg)[0].mean() + cKDTree(pg).query(pt)[0].mean()) / 2)
+    cd = float((nearest(pg, pt)[0].mean() + nearest(pt, pg)[0].mean()) / 2)
     pr = info.get("printable") or {}
     return {"case": cid, "ok": True, "cd_mm": cd, "source": info.get("source"), "warnings": info.get("warnings"),
             "sil_iou": float(np.mean([v["iou"] for v in sil.values()])),
@@ -407,11 +476,16 @@ def score(a) -> None:
     out.mkdir(parents=True, exist_ok=True)
     runs = [Path(r) for r in a.runs]
     names = sorted(set.intersection(*[{p.name for p in r.iterdir() if (p / "info.json").exists()} for r in runs]))
+    import multiprocessing as mp
     from concurrent.futures import ProcessPoolExecutor
 
+    nthr = max(1, (os.cpu_count() or 4) // max(a.workers, 1))
+    for k in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):  # spawn 出的子进程启动时就读这些
+        os.environ[k] = str(nthr)
     all_rows = {}
     for r in runs:
-        with ProcessPoolExecutor(a.workers) as ex:
+        # spawn：子进程里要用 CUDA（fork 出来的子进程不能用）
+        with ProcessPoolExecutor(a.workers, mp_context=mp.get_context("spawn"), initializer=_limit_threads, initargs=(nthr,)) as ex:
             rows = [x for x in ex.map(score_case, [data] * len(names), [a.split] * len(names), [r] * len(names), names) if x]
         all_rows[r.name] = {x["case"]: x for x in rows}
         (out / f"rows_{r.name}.json").write_text(json.dumps(rows, ensure_ascii=False, default=float))
