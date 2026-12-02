@@ -762,6 +762,8 @@ def generate_prep_crown(
     # 侧面加厚（下 / 中 / 上，mm）：评分卡偶数号病人量到侧面比原牙瘦 0.13 / 0.20 / 0.23 mm，补回这么多；
     # 奇数号病人验证：瘦 0.17 / 0.20 / 0.25 → 0.07 / 0.09 / 0.16 mm，外形 RMSE 0.459 → 0.435
     side_off = [float(x) for x in os.environ.get("PREP_SIDE_OFFSET", "0.13,0.20,0.23").split(",")]
+    if outer_tooth.info.get("voxel_skipped"):  # 16 / 26 体素路出错退回了扩散模型：形状差很多（真实病例轮廓 0.18 → 0.32 mm），要让人看到
+        warnings.append(f"{fdi} 体素精修没用上（{str(outer_tooth.info['voxel_skipped'])[:80]}），外形用的是备用模型")
     if not str(outer_tooth.info.get("source", "")).count("voxel"):  # 16 / 26 体素模型这条路侧面不瘦（评分卡 +0.0–0.5 mm），不加
         _side_bulge(outer, outer_loop, crown_margin, frame, side_off)
 
@@ -1018,6 +1020,7 @@ def generate_prep_crown(
     info = {
         "type": "prep_crown",
         "source": outer_tooth.info.get("source"),
+        "voxel_skipped": outer_tooth.info.get("voxel_skipped"),
         "scale": outer_tooth.info.get("scale"),
         "cement_gap_mm": prefs.cement_gap,
         "min_thickness_before_mm": round(float(before.min()), 3),

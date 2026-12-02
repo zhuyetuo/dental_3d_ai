@@ -934,6 +934,9 @@ class VoxelRefinedGenerator:
         try:
             return self._generate(ctx, target, margin, prep)
         except Exception as exc:  # noqa: BLE001
+            import traceback
+
+            print(f"[voxel] {target.fdi} 体素路出错，退回 base：{type(exc).__name__}: {exc}\n{traceback.format_exc()[-800:]}", flush=True)
             tooth = self._gen_base(ctx, target, margin, prep)
             tooth.info["voxel_skipped"] = f"{type(exc).__name__}: {exc}"
             return tooth
@@ -967,13 +970,24 @@ class VoxelRefinedGenerator:
         pp, _ = trimesh.sample.sample_surface(prep, N_PREP, seed=1)
         pp = to_data(pp)
         c = crop_center(pp)
+        from .learned import local_context_enabled, local_neighbors, opposing_teeth
+
         labels = np.asarray(ctx.labels)
-        nb = to_data(np.asarray(ctx.mesh.vertices)[np.isin(labels, [target.fdi - 1, target.fdi + 1])])
+        nb_fdi = [target.fdi - 1, target.fdi + 1]
+        if local_context_enabled():  # 两侧各最近的现存牙（紧挨着的缺了往外找）
+            ex = np.array(sorted({int(f) for f in np.unique(labels) if f > 0 and f != target.fdi
+                                  and (f // 10 in (1, 2)) == (target.fdi // 10 in (1, 2)) and (labels == f).sum() >= 200}))
+            if len(ex):
+                nb_fdi = [int(ex[i]) for i in local_neighbors(ex, target.fdi)]
+        nb = to_data(np.asarray(ctx.mesh.vertices)[np.isin(labels, nb_fdi)])
         ant = np.zeros((0, 3))
         if ctx.antagonist is not None:  # 和训练数据一样只要对颌的牙（不要牙龈），范围也照训练数据（缺隙上方一段）
             av = np.asarray(ctx.antagonist.vertices)
             if ctx.antagonist_labels is not None and len(ctx.antagonist_labels) == len(av):
-                av = av[np.asarray(ctx.antagonist_labels) > 0]
+                al = np.asarray(ctx.antagonist_labels)
+                opp = np.isin(al, opposing_teeth(target.fdi))
+                # 只要咬合的 3 颗（CONTEXT_LOCAL）；标签里没有这几颗就退回所有牙
+                av = av[opp] if (local_context_enabled() and opp.sum() >= 64) else av[al > 0]
             ant = to_data(av)
             r = ant - c
             ant = ant[(np.abs(r[:, 0]) < 16) & (r[:, 1] > -1) & (r[:, 1] < 13) & (np.abs(r[:, 2]) < 9)]

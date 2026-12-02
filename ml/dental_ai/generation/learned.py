@@ -104,7 +104,9 @@ def jitter_rim(rim):
 # ---------------------------------------------------------------- 缓存
 
 
-def _tooth_points(mesh, labels, seed: int):
+def _tooth_points(mesh, labels, seed: int, require_border: bool = True):
+    """require_border=False（推理用）：不要求牙有和别的标签交界的边界环——边界环只在训练缓存里用；
+    只有邻牙、没有牙龈的输入（CrownFusion 局部牙弓、单颗牙块）每颗牙都是孤立的一块，没有交界，原来会被全部丢掉。"""
     rng = np.random.default_rng(seed)
     labels = np.asarray(labels)
     referenced = np.zeros(len(mesh.vertices), bool)
@@ -119,12 +121,13 @@ def _tooth_points(mesh, labels, seed: int):
     for fdi in sorted(int(f) for f in np.unique(labels) if f > 0):
         idx = np.flatnonzero((labels == fdi) & referenced)
         border = np.flatnonzero((labels == fdi) & on_border)
-        if len(idx) < MIN_VERTS or len(border) < 8:
+        if len(idx) < MIN_VERTS or (require_border and len(border) < 8):
             continue
         pick = rng.choice(idx, TOOTH_POINTS, replace=len(idx) < TOOTH_POINTS)
         fdis.append(fdi)
         pts.append(np.asarray(mesh.vertices)[pick].astype(np.float32))
-        rims.append(np.asarray(mesh.vertices)[rng.choice(border, RIM_POINTS, replace=len(border) < RIM_POINTS)].astype(np.float32))
+        rb = border if len(border) else idx
+        rims.append(np.asarray(mesh.vertices)[rng.choice(rb, RIM_POINTS, replace=len(rb) < RIM_POINTS)].astype(np.float32))
     if not pts:
         return np.zeros(0, np.int16), np.zeros((0, TOOTH_POINTS, 3), np.float32), np.zeros((0, RIM_POINTS, 3), np.float32)
     return np.array(fdis, np.int16), np.stack(pts), np.stack(rims)
@@ -249,6 +252,41 @@ def arch_index(fdi: int, target: int) -> int:
     """牙弓上的位置：目标牙所在一侧 8..1 → 0..7，对侧 1..8 → 8..15。"""
     q, p = divmod(int(fdi), 10)
     return 8 - p if q == target // 10 else 7 + p
+
+
+def local_neighbors(fdi, target: int) -> np.ndarray:
+    """同颌现存牙里，目标牙两侧各最近的一颗（“相邻的两颗牙”；紧挨着的缺了就往外找下一颗）。返回在 fdi 里的下标。"""
+    idx = np.array([arch_index(f, target) for f in fdi])
+    ti = arch_index(target, target)
+    keep = []
+    if (idx > ti).any():
+        keep.append(int(np.argmin(np.where(idx > ti, idx, 99))))
+    if (idx < ti).any():
+        keep.append(int(np.argmax(np.where(idx < ti, idx, -1))))
+    return np.array(sorted(keep), int)
+
+
+def opposing_teeth(target: int, n: int = 3) -> list[int]:
+    """对颌上和目标牙咬在一起的 n 颗（16 → 45 / 46 / 47）：同位置那颗和它前后各一颗。"""
+    q, p = divmod(int(target), 10)
+    oq = {1: 4, 2: 3, 3: 2, 4: 1}[q]
+    half = n // 2
+    return [oq * 10 + k for k in range(max(1, p - half), min(8, p + half) + 1)]
+
+
+def local_context_enabled() -> bool:
+    """CONTEXT_LOCAL=1（默认）：牙冠只看相邻的两颗牙 + 对颌 3 颗 + 预备体 + 颈缘线，不看整副牙弓（用户 12-02 定的口径）。"""
+    import os
+
+    return os.environ.get("CONTEXT_LOCAL", "1") == "1"
+
+
+def antagonist_local_vertices(ant_mesh, ant_labels, target: int):
+    """对颌只取咬合的 3 颗牙的顶点（有对颌标签时）；没有标签返回 None，由调用方按缺隙上方的范围裁。"""
+    if ant_labels is None or len(ant_labels) != len(ant_mesh.vertices):
+        return None
+    keep = np.isin(np.asarray(ant_labels), opposing_teeth(target))
+    return np.flatnonzero(keep) if keep.sum() >= 64 else None
 
 
 def target_class(fdi: int) -> int:
@@ -995,10 +1033,14 @@ class LearnedGenerator:
         labels = np.asarray(ctx.labels).copy()
         labels[np.isin(labels, list(ctx.excluded_donors) + [target.fdi])] = 0  # 预备体形态被磨改过，不当上下文
         canon = trimesh.Trimesh(np.asarray(ctx.mesh.vertices) @ rot.T, ctx.mesh.faces, process=False)
-        fdi, pts, _ = _tooth_points(canon, labels, seed=0)
+        local = local_context_enabled() and prep is not None  # 只对预备体牙冠（缺失牙生成仍看整副牙弓，没在真实数据上评过）
+        fdi, pts, _ = _tooth_points(canon, labels, seed=0, require_border=not local)
         same_jaw = np.array([(f // 10 in (1, 2)) == (target.fdi // 10 in (1, 2)) for f in fdi], bool)
         fdi, pts = fdi[same_jaw], pts[same_jaw]
-        if len(fdi) < 2:
+        if local and len(fdi):
+            k = local_neighbors(fdi, target.fdi)
+            fdi, pts = fdi[k], pts[k]
+        if len(fdi) < (1 if local else 2):
             return self._fall(ctx, target, "现存牙太少")
         try:
             c, c_idx, origin = build_context(fdi, pts, target.fdi, np.random.default_rng(0))
@@ -1010,8 +1052,12 @@ class LearnedGenerator:
         a6 = None
         if getattr(model, "antagonist", False) and ctx.antagonist is not None and len(ctx.antagonist.vertices):
             # 带对颌分支的模型：缺隙上方的对颌表面也给它看，生成时就知道该多高、尖窝朝哪
-            a6 = crop_antagonist(antagonist_points(np.asarray(ctx.antagonist.vertices) @ rot.T, np.asarray(ctx.antagonist.vertex_normals) @ rot.T),
-                                 origin, np.random.default_rng(0))
+            av, an = np.asarray(ctx.antagonist.vertices), np.asarray(ctx.antagonist.vertex_normals)
+            if local:  # 只看咬合的 3 颗（有对颌标签时；没有就照旧按缺隙上方的范围裁）
+                sel = antagonist_local_vertices(ctx.antagonist, getattr(ctx, "antagonist_labels", None), target.fdi)
+                if sel is not None:
+                    av, an = av[sel], an[sel]
+            a6 = crop_antagonist(antagonist_points(av @ rot.T, an @ rot.T), origin, np.random.default_rng(0))
         extra = () if a6 is None else (torch.tensor((a6 * np.concatenate([sign, sign])).astype(np.float32))[None].to(self.device),
                                        torch.ones(1, device=self.device))
         use_margin = getattr(model, "margin", False) and margin is not None and len(margin) >= 8
