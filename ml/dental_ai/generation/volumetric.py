@@ -222,6 +222,48 @@ def _sdf_from_occ_gpu(occ: np.ndarray, h: float, sigma: float = 0.7, device: str
     return phi
 
 
+def _refine_sdf_exact(phi, tris: np.ndarray, origin: np.ndarray, h: float, band_vox: float = 4.0, tol_vox: float = 1.0):
+    """零面附近 ±band 内把 EDT 距离换成到三角形面片的点到平面距离（符号仍按占据场）。
+
+    二值占据做 EDT 得到的距离是按体素台阶量化的：平缓的牙面上每跨一层体素就有一个台阶，等值面上表现为一圈圈
+    等高线纹和成块的网格纹，后面的高斯 / Taubin 只能压小、去不掉。这里在零面附近用密采样点 + 法向的点到平面距离，
+    几个最近点按距离加权，距离不再量化。和 EDT 相差超过 tol（翻边夹在实体里的面、比体素还薄的结构）的格子保留 EDT，
+    所以翻边免疫这一点不变。返回 (phi, 换掉的比例)。
+    """
+    import torch
+
+    band = band_vox * h
+    sel = phi.abs() < band
+    idx = sel.nonzero(as_tuple=False)
+    if not len(idx):
+        return phi, 0.0
+    tris = np.asarray(tris, float)
+    cr = np.cross(tris[:, 1] - tris[:, 0], tris[:, 2] - tris[:, 0])
+    area2 = np.linalg.norm(cr, axis=1)
+    ok = area2 > 1e-12
+    tris, cr, area2 = tris[ok], cr[ok], area2[ok]
+    nrm = cr / area2[:, None]
+    total = float(area2.sum() * 0.5)
+    n = int(np.clip(total / (0.3 * h) ** 2, 300_000, 2_500_000))
+    rng = np.random.default_rng(0)
+    fi = rng.choice(len(tris), size=n, p=area2 / area2.sum())
+    r1 = np.sqrt(rng.random(n))
+    r2 = rng.random(n)
+    pts = tris[fi, 0] * (1 - r1)[:, None] + tris[fi, 1] * (r1 * (1 - r2))[:, None] + tris[fi, 2] * (r1 * r2)[:, None]
+    q = idx.double().cpu().numpy() * h + np.asarray(origin, float)[None]
+    dd, ii = cKDTree(pts).query(q, k=6, workers=-1)
+    pp = np.abs(((q[:, None, :] - pts[ii]) * nrm[fi[ii]]).sum(-1))
+    w = 1.0 / (dd + 0.1 * h)
+    d = np.minimum((pp * w).sum(1) / w.sum(1), dd[:, 0])
+    old = phi[sel]
+    d_t = torch.as_tensor(d, dtype=old.dtype, device=old.device)
+    good = (d_t - old.abs()).abs() < tol_vox * h
+    new = torch.where(good, torch.where(old < 0, -d_t, d_t), old)
+    out = phi.clone()
+    out[sel] = new
+    return out, round(float(good.float().mean()), 3)
+
+
 def _margin_dist_gpu(origin: np.ndarray, h: float, shape: tuple[int, int, int], margin_pts: np.ndarray, device: str = "cuda"):
     """计算每个体素到密集颈缘点集的最近 3D 距离 d_margin（GPU 分片）。"""
     import torch
@@ -854,7 +896,7 @@ class _ContactField:
     grow：在缝最小的那条线附近把距离场整侧往邻牙拉（权重沿接触方向单调、横向高斯衰减，和 contacts.py 的“整侧拉长”一样）；
     clip：越过邻牙表面 pen mm 以上的体素一律判为外面。都在提取表面之前做，提出来的仍是流形、没有翻边。"""
 
-    def __init__(self, nb_loc_pts: np.ndarray, crown_loc_pts: np.ndarray, origin, h, shape, gate, cell: float = 0.25, device: str = "cuda"):
+    def __init__(self, nb_loc_pts: np.ndarray, crown_loc_pts: np.ndarray, origin, h, shape, gate, cell: float = 0.25, device: str = "cuda", gate_w=None):
         import torch
 
         dev = _resolve_device(device)
@@ -897,8 +939,24 @@ class _ContactField:
         self.idx = ibv * nb_z + izv
         # 限制越过时用周围 3×3 格里最近的邻牙位置（保守）：邻牙面和比较方向接近平行时，换一种格子切法（评分卡）量到的 near 能差零点几毫米
         near_dil = ndimage.minimum_filter(near.reshape(nb_b, nb_z), size=3, mode="nearest").ravel()
-        self.near_v = torch.as_tensor(near_dil, device=dev)[self.idx]
+        nd = torch.as_tensor(near_dil, device=dev)
+        self.near_v = nd[self.idx]
+        if os.environ.get("REBUILD_CONTACT_BILINEAR", "1") == "1":
+            # 按格取值是 0.25 mm 一级的台阶，切出来的接触面上一道道横纹；四角都有值的地方改成双线性插值
+            fb = ((self.b - self.b0) / cell - 0.5).clamp(0, nb_b - 1.001)
+            fz = ((self.z - self.z0) / cell - 0.5).clamp(0, nb_z - 1.001)
+            b0i, z0i = fb.floor().long(), fz.floor().long()
+            tb, tz = fb - b0i, fz - z0i
+            c00 = nd[b0i * nb_z + z0i]
+            c10 = nd[(b0i + 1) * nb_z + z0i]
+            c01 = nd[b0i * nb_z + z0i + 1]
+            c11 = nd[(b0i + 1) * nb_z + z0i + 1]
+            fin = torch.isfinite(c00) & torch.isfinite(c10) & torch.isfinite(c01) & torch.isfinite(c11)
+            bil = (c00 * (1 - tb) + c10 * tb) * (1 - tz) + (c01 * (1 - tb) + c11 * tb) * tz
+            self.near_v = torch.where(fin, bil, self.near_v)
+            del fb, fz, b0i, z0i, tb, tz, c00, c10, c01, c11, fin, bil
         self.gate = gate  # 颈缘线以上一定高度才算邻接区（不在牙龈高度上拉）
+        self.gate_w = gate_w  # 拉的时候用的软门控（硬门控在门槛高度上拉出一道台阶）
         self.beyond = self.s > self.med
 
     def gap(self, phi):
@@ -921,7 +979,8 @@ class _ContactField:
         a = ((self.s - far_k) / L + 1.0).clamp(0.0, 1.0)
         a = a * a * (3.0 - 2.0 * a)
         q2 = (self.b - bk) ** 2 + (self.z - zk) ** 2
-        w = a * (-q2 / (2.0 * lateral * lateral)).exp() * self.gate.float()
+        gw = self.gate_w if self.gate_w is not None else self.gate.float()
+        w = a * (-q2 / (2.0 * lateral * lateral)).exp() * gw
         return phi - w * amount
 
     def clip(self, phi, pen: float):
@@ -964,6 +1023,9 @@ def rebuild_volume(
     sigma_final = float(os.environ.get("REBUILD_SIGMA_FINAL", "0.65"))
     iso_bias = float(os.environ.get("REBUILD_ISO_BIAS", "0.01"))
     taubin_iters = int(os.environ.get("REBUILD_TAUBIN", "6"))
+    # 零面附近换成精确距离（去等高线纹 / 网格纹，见 _refine_sdf_exact）；REBUILD_EXACT=0 回到纯 EDT
+    exact = os.environ.get("REBUILD_EXACT", "1") == "1"
+    sigma_exact = float(os.environ.get("REBUILD_SIGMA_EXACT", "0.0"))
 
     R = np.stack([frame.u, frame.v, frame.up], axis=1).astype(float)
     C = np.asarray(frame.center, float)
@@ -1018,7 +1080,22 @@ def rebuild_volume(
             # 4. GPU 精确 3D EDT + 厚度按构造保证（方位角底线 z_floor 免疫深扇贝颈缘）
             t0 = time.time()
             phi_prep_raw = _sdf_from_occ_gpu(occ_prep_surf, h, sigma=0.0)
-            phi_prep_sm = _gaussian3d_gpu(phi_prep_raw, sigma_prep)
+            if exact:
+                phi_prep_raw, info["exact_prep"] = _refine_sdf_exact(phi_prep_raw, prep_tris, origin, h)
+            sigma_env = float(os.environ.get("REBUILD_SIGMA_PREP_ENV", "2.5"))
+            if sigma_env > 0:
+                # 保厚度的那层壳（预备体外扩）在颈部常常比外表面靠外，预备体扫描上的小坑小包会原样印到牙冠颈部（一圈疙瘩）。
+                # 先大半径平滑，再在平滑后比原场“变薄”的地方局部压回：max-pool 覆盖高斯支撑，所以压回量 ≥ 变薄量，厚度不减
+                import torch.nn.functional as _F
+
+                big = _gaussian3d_gpu(phi_prep_raw, sigma_env)
+                ex = (big - phi_prep_raw).clamp(min=0.0)
+                rr = max(1, int(round(3.0 * sigma_env)))
+                ex = _F.max_pool3d(ex[None, None], kernel_size=2 * rr + 1, stride=1, padding=rr)[0, 0]
+                phi_prep_sm = big - 1.02 * _gaussian3d_gpu(ex, sigma_env)
+                del big, ex
+            else:
+                phi_prep_sm = _gaussian3d_gpu(phi_prep_raw, sigma_prep)
             phi_prep = torch.minimum(phi_prep_raw, phi_prep_sm)
             del phi_prep_raw, phi_prep_sm
 
@@ -1046,7 +1123,12 @@ def rebuild_volume(
             w_up = ((zs_g - z_floor_xy) / 0.20).clamp(0.0, 1.0)
             w_up = w_up * w_up * (3.0 - 2.0 * w_up)
             # 邻接只在颈缘线以上 contact_floor mm 起作用（牙龈高度上不拉）
-            contact_gate = (zs_g - z_floor_xy) > float(os.environ.get("REBUILD_CONTACT_FLOOR", "0.8"))
+            c_floor = float(os.environ.get("REBUILD_CONTACT_FLOOR", "0.8"))
+            contact_gate = (zs_g - z_floor_xy) > c_floor
+            contact_w = None
+            if os.environ.get("REBUILD_CONTACT_SOFT", "1") == "1":
+                contact_w = ((zs_g - z_floor_xy - c_floor + 0.3) / 0.6).clamp(0.0, 1.0)
+                contact_w = contact_w * contact_w * (3.0 - 2.0 * contact_w)
             del z_floor_xy
 
             ramp_lo = 0.20
@@ -1065,7 +1147,8 @@ def rebuild_volume(
                     if nb is None or not len(nb.faces):
                         continue
                     nb_pts = to_loc(np.asarray(trimesh.sample.sample_surface(nb, 20000, seed=0)[0]))
-                    cfields[nfdi] = _ContactField(nb_pts, crown_pts, origin, h, shape, contact_gate.expand(shape))
+                    cfields[nfdi] = _ContactField(nb_pts, crown_pts, origin, h, shape, contact_gate.expand(shape),
+                                                  gate_w=None if contact_w is None else contact_w.expand(shape))
             z_cap = float(origin[2] + 3.0 * h)
             del dm_g, w_up, u, s, target_t, phi_prep
             info["t_edt"] = round(time.time() - t0, 2)
@@ -1081,7 +1164,11 @@ def rebuild_volume(
             for close_r, sf in ((0, sigma_final), (1, 0.85), (2, 1.05), (4, 1.25), (7, 1.5)):
                 close_used = close_r
                 if close_r == 0:
-                    phi_outer = _sdf_from_occ_gpu(occ_outer_raw, h, sigma=sigma_outer) - iso_bias
+                    if exact:
+                        phi_outer, info["exact_outer"] = _refine_sdf_exact(_sdf_from_occ_gpu(occ_outer_raw, h, sigma=0.0), outer_tris, origin, h)
+                        phi_outer = _gaussian3d_gpu(phi_outer, sigma_exact) - iso_bias
+                    else:
+                        phi_outer = _sdf_from_occ_gpu(occ_outer_raw, h, sigma=sigma_outer) - iso_bias
                     hk = (0.5 + 0.5 * (phi_shell - phi_outer) / smooth_k).clamp(0.0, 1.0)
                     phi_final = phi_shell * (1.0 - hk) + phi_outer * hk - smooth_k * hk * (1.0 - hk)
                     del phi_outer, hk
@@ -1090,7 +1177,11 @@ def rebuild_volume(
                         occ_union_base = occ_outer_raw | (phi_shell.cpu().numpy() < 0.0)
                     occ_c = ndimage.binary_closing(occ_union_base, iterations=close_r)
                     occ_c = ndimage.binary_fill_holes(occ_c)
-                    phi_c = _sdf_from_occ_gpu(occ_c, h, sigma=sigma_outer) - iso_bias
+                    if exact:  # 闭运算填掉的地方和原网格差得多，自动保留 EDT
+                        phi_c, _ = _refine_sdf_exact(_sdf_from_occ_gpu(occ_c, h, sigma=0.0), outer_tris, origin, h)
+                        phi_c = _gaussian3d_gpu(phi_c, max(sigma_exact, 0.5)) - iso_bias
+                    else:
+                        phi_c = _sdf_from_occ_gpu(occ_c, h, sigma=sigma_outer) - iso_bias
                     hk = (0.5 + 0.5 * (phi_shell - phi_c) / smooth_k).clamp(0.0, 1.0)
                     phi_final = phi_shell * (1.0 - hk) + phi_c * hk - smooth_k * hk * (1.0 - hk)
                     del occ_c, phi_c, hk
@@ -1251,6 +1342,13 @@ def rebuild_volume(
         return None, info
 
     out_world = trimesh.Trimesh(to_world(out_loc.vertices), np.asarray(out_loc.faces), process=False)
+    dump = os.environ.get("REBUILD_DUMP")
+    if dump:  # 调试：中间网格（世界坐标）
+        os.makedirs(dump, exist_ok=True)
+        outer.export(os.path.join(dump, "in_outer.ply"))
+        trimesh.Trimesh(to_world(vol_mesh.vertices), np.asarray(vol_mesh.faces), process=False).export(os.path.join(dump, "vol.ply"))
+        trimesh.Trimesh(to_world(cut_mesh.vertices), np.asarray(cut_mesh.faces), process=False).export(os.path.join(dump, "cut.ply"))
+        out_world.export(os.path.join(dump, "out.ply"))
     info["t_cut"] = round(time.time() - t0, 2)
     info["t_total"] = round(time.time() - t_start, 2)
     info["folds"] = int(len(fold_edges(out_world)))
