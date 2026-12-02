@@ -904,6 +904,8 @@ class _ContactField:
         # 方向和评分卡 crown_quality.proximal 完全一致：牙冠上部（最高处往下 4.5 mm）的中心 → 邻牙中心，水平投影。
         # 用整个牙冠中心时方向偏几度，斜着贴的接触面按评分卡量会差几百微米（45 号示例对 44：场里 0.03、评分卡 −0.44）
         zc = crown_loc_pts[:, 2]
+        # 评分卡只看牙冠最高处往下 4.5 mm：接触做在这段以下，评分卡看不到，照样报缝（10534 对 17 0.43 mm、10539 0.15 mm）
+        self.z_band = float(np.percentile(zc, 98) - float(os.environ.get("REBUILD_CONTACT_BAND", "4.3")))
         crown_loc_pts = crown_loc_pts[zc >= np.percentile(zc, 98) - 4.5]
         ax = nb_loc_pts.mean(0) - crown_loc_pts.mean(0)
         ax[2] = 0.0
@@ -939,23 +941,40 @@ class _ContactField:
         self.idx = ibv * nb_z + izv
         # 限制越过时用周围 3×3 格里最近的邻牙位置（保守）：邻牙面和比较方向接近平行时，换一种格子切法（评分卡）量到的 near 能差零点几毫米
         near_dil = ndimage.minimum_filter(near.reshape(nb_b, nb_z), size=3, mode="nearest").ravel()
-        nd = torch.as_tensor(near_dil, device=dev)
-        self.near_v = nd[self.idx]
-        if os.environ.get("REBUILD_CONTACT_BILINEAR", "1") == "1":
-            # 按格取值是 0.25 mm 一级的台阶，切出来的接触面上一道道横纹；四角都有值的地方改成双线性插值
+        bilinear = os.environ.get("REBUILD_CONTACT_BILINEAR", "1") == "1"
+        if bilinear:
             fb = ((self.b - self.b0) / cell - 0.5).clamp(0, nb_b - 1.001)
             fz = ((self.z - self.z0) / cell - 0.5).clamp(0, nb_z - 1.001)
             b0i, z0i = fb.floor().long(), fz.floor().long()
             tb, tz = fb - b0i, fz - z0i
-            c00 = nd[b0i * nb_z + z0i]
-            c10 = nd[(b0i + 1) * nb_z + z0i]
-            c01 = nd[b0i * nb_z + z0i + 1]
-            c11 = nd[(b0i + 1) * nb_z + z0i + 1]
-            fin = torch.isfinite(c00) & torch.isfinite(c10) & torch.isfinite(c01) & torch.isfinite(c11)
-            bil = (c00 * (1 - tb) + c10 * tb) * (1 - tz) + (c01 * (1 - tb) + c11 * tb) * tz
-            self.near_v = torch.where(fin, bil, self.near_v)
-            del fb, fz, b0i, z0i, tb, tz, c00, c10, c01, c11, fin, bil
-        self.gate = gate  # 颈缘线以上一定高度才算邻接区（不在牙龈高度上拉）
+
+        def _field(arr):
+            """按格取值；四角都有值的地方双线性插值（按格取值是 0.25 mm 一级的台阶，切出来的接触面上一道道横纹）。"""
+            nd = torch.as_tensor(arr, device=dev)
+            v = nd[self.idx]
+            if bilinear:
+                c00, c10 = nd[b0i * nb_z + z0i], nd[(b0i + 1) * nb_z + z0i]
+                c01, c11 = nd[b0i * nb_z + z0i + 1], nd[(b0i + 1) * nb_z + z0i + 1]
+                fin = torch.isfinite(c00) & torch.isfinite(c10) & torch.isfinite(c01) & torch.isfinite(c11)
+                bil = (c00 * (1 - tb) + c10 * tb) * (1 - tz) + (c01 * (1 - tb) + c11 * tb) * tz
+                v = torch.where(fin, bil, v)
+            return v
+
+        self.near_v = _field(near_dil)
+        # 宽松的限制（clip_loose 用）：接触区（门控以上）不取 3×3 最小、用各格自己的值。邻牙面和接触方向斜时 3×3 最小比实际
+        # 靠前零点一几毫米，牙冠被挡在邻牙外（16 号示例对 17 缝 0.21 mm，量的是真实三维最小距离）；颈部仍用保守的 3×3 最小
+        self.near_loose = None
+        if os.environ.get("REBUILD_CONTACT_LOOSE", "1") == "1":
+            w = gate_w if gate_w is not None else gate.float()
+            raw_v = _field(near)
+            both = torch.isfinite(raw_v) & torch.isfinite(self.near_v)
+            self.near_loose = torch.where(both, self.near_v + (raw_v - self.near_v) * w, self.near_v)
+            del raw_v, both
+        if bilinear:
+            del fb, fz, b0i, z0i, tb, tz
+        if os.environ.get("REBUILD_CONTACT_BAND", "4.3") != "0":
+            gate = gate & (self.z >= self.z_band)
+        self.gate = gate  # 颈缘线以上一定高度、且在评分卡量的那一段里才算邻接区（不在牙龈高度上拉）
         self.gate_w = gate_w  # 拉的时候用的软门控（硬门控在门槛高度上拉出一道台阶）
         self.beyond = self.s > self.med
 
@@ -983,11 +1002,15 @@ class _ContactField:
         w = a * (-q2 / (2.0 * lateral * lateral)).exp() * gw
         return phi - w * amount
 
-    def clip(self, phi, pen: float):
+    def clip(self, phi, pen: float, loose: float = 0.0):
+        """loose：0 = 保守限制，1 = 宽松限制，中间按比例插。"""
         import torch
 
-        lim = self.s - (self.near_v + pen)
-        ok = torch.isfinite(self.near_v) & self.beyond
+        nv = self.near_v
+        if loose > 0 and self.near_loose is not None:
+            nv = torch.where(torch.isfinite(self.near_loose), self.near_v + (self.near_loose - self.near_v) * float(loose), self.near_v)
+        lim = self.s - (nv + pen)
+        ok = torch.isfinite(nv) & self.beyond
         return torch.where(ok, torch.maximum(phi, lim), phi)
 
 
@@ -1203,10 +1226,18 @@ def rebuild_volume(
                     phi_final = _gaussian3d_gpu(phi_final, sf)
                 cgrid = {}
                 for nfdi, cf in cfields.items():
-                    phi_final = cf.clip(phi_final, pen)
+                    # 保守限制下还留着缝（网格里 > 0.01 mm）：这颗邻牙逐级放宽到宽松限制（见 _ContactField.near_loose），贴上就停
+                    loose = 0.0
+                    for loose in ((0.0, 0.35, 0.7, 1.0) if cf.near_loose is not None else (0.0,)):
+                        phi_c = cf.clip(phi_final, pen, loose=loose)
+                        g_c = cf.gap(phi_c)[0]
+                        if not np.isfinite(g_c) or g_c <= 0.01:
+                            break
+                    phi_final = phi_c
+                    del phi_c
                     inside = (phi_final < 0) & cf.beyond & torch.isfinite(cf.near_v)
                     mpen = float((cf.s - cf.near_v)[inside].max()) if bool(inside.any()) else float("nan")
-                    cgrid[str(nfdi)] = (round(cf.gap(phi_final)[0], 3), round(mpen, 3))
+                    cgrid[str(nfdi)] = (round(cf.gap(phi_final)[0], 3), round(mpen, 3), loose)
                 info["contact_grid"] = cgrid
                 phi_final[:2, :, :] = 1.0
                 phi_final[-2:, :, :] = 1.0
