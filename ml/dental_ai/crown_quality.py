@@ -60,7 +60,8 @@ def _crop(surface: trimesh.Trimesh, points: np.ndarray, reach: float) -> trimesh
     return surface.submesh([np.flatnonzero(keep)], append=True, repair=False)
 
 
-def proximal(points: np.ndarray, area: float, neighbor: trimesh.Trimesh, up: np.ndarray, band: float = 4.5, cell: float = 0.25) -> dict:
+def proximal(points: np.ndarray, area: float, neighbor: trimesh.Trimesh, up: np.ndarray, band: float = 4.5, cell: float = 0.25,
+             exact: bool = True) -> dict:
     """只看牙冠上部（最高处往下 band 以内）：邻接点都在这一段里，封闭的生成牙冠在牙龈下的底座不算。
 
     有缝时 gap = 两个表面的最小距离。挤进邻牙的深度不能靠“在邻牙表面的哪一侧”来判断：邻牙是按标签切出来的开放曲面，
@@ -97,7 +98,40 @@ def proximal(points: np.ndarray, area: float, neighbor: trimesh.Trimesh, up: np.
     np.minimum.at(near, (ih[beyond], it[beyond]), sn[beyond])
     both = np.isfinite(far) & np.isfinite(near)
     depth = float((far - near)[both].max()) if both.any() else 0.0
+    if depth > 0.03 and exact:
+        depth = _exact_line_depth(points, neighbor, axis, up, side, h0, t0, shape, cell, near, float(np.median(points @ axis)))
     return {"gap": -depth if depth > 0.03 else float(dist.min()), "contact_area": float((dist <= CONTACT_MM).mean() * area)}
+
+
+def _exact_line_depth(points, neighbor, axis, up, side, h0, t0, shape, cell, near, med, max_rays: int = 6000) -> float:
+    """逐格比较在斜着贴的接触面上会误报压进：同一格（0.25 mm）里牙冠朝邻牙最靠前的点和邻牙朝牙冠最靠后的点横向错开，
+    斜面上沿接触方向就差 0.25·tanθ（46 号示例对 45：格子里 −0.12，实际表面还隔着 0.016 mm）。这里只复核格子里报压进的那些牙冠点：
+    从每个点沿接触方向打一条线，量邻牙朝牙冠一侧的表面在这同一条线上的位置（精确到三角面），压进 = 点越过它多少。
+    线从邻牙边上擦过、没打中邻牙的（开放曲面的边界外）不算压进，和原来“边界附近不可靠”的处理一致。"""
+    ih = np.clip(np.floor((points @ up - h0) / cell).astype(int), 0, shape[0] - 1)
+    it = np.clip(np.floor((points @ side - t0) / cell).astype(int), 0, shape[1] - 1)
+    s = points @ axis
+    over = s - near[ih, it]
+    cand = np.flatnonzero(np.isfinite(over) & (over > 0.03))
+    if not len(cand):
+        return 0.0
+    if len(cand) > max_rays:
+        cand = cand[np.argsort(-over[cand])[:max_rays]]
+    p = points[cand]
+    origins = p + (med - s[cand])[:, None] * axis[None]  # 线从牙冠中心那一侧（和逐格比较里“邻牙只算中心外侧”同一个起点）往邻牙打
+    dirs = np.repeat(axis[None], len(p), axis=0)
+    from trimesh.ray.ray_triangle import RayMeshIntersector
+
+    loc, ray_i, _ = RayMeshIntersector(neighbor).intersects_location(origins, dirs, multiple_hits=True)
+    if not len(loc):
+        return 0.0
+    s_hit = loc @ axis
+    ok = s_hit > med
+    first = np.full(len(p), np.inf)
+    np.minimum.at(first, ray_i[ok], s_hit[ok])
+    d = s[cand] - first
+    d = d[np.isfinite(d)]
+    return float(max(d.max(), 0.0)) if len(d) else 0.0
 
 
 def occlusion(points: np.ndarray, area: float, antagonist: trimesh.Trimesh) -> dict:
