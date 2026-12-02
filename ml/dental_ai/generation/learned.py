@@ -274,11 +274,19 @@ def opposing_teeth(target: int, n: int = 3) -> list[int]:
     return [oq * 10 + k for k in range(max(1, p - half), min(8, p + half) + 1)]
 
 
-def local_context_enabled() -> bool:
-    """CONTEXT_LOCAL=1（默认）：牙冠只看相邻的两颗牙 + 对颌 3 颗 + 预备体 + 颈缘线，不看整副牙弓（用户 12-02 定的口径）。"""
+def local_context_enabled(fdi: int | None = None) -> bool:
+    """牙冠只看相邻的两颗牙 + 对颌 3 颗 + 预备体 + 颈缘线，不看整副牙弓（用户 12-02 定的口径）。
+    CONTEXT_LOCAL=voxel（默认）：只对 16 / 26 体素路（真实病例 30 例验证过，和等价做法一样好）；
+    =1：所有预备体牙冠（形状模型是整副牙弓上下文训的，只给两颗邻牙时 46 / 45 示例离原牙 0.315 → 0.443 / 0.306 → 0.326 mm，
+    要先按“只留邻牙”重训形状模型）；=0：都看整副牙弓。"""
     import os
 
-    return os.environ.get("CONTEXT_LOCAL", "1") == "1"
+    mode = os.environ.get("CONTEXT_LOCAL", "voxel")
+    if mode == "1":
+        return True
+    if mode == "voxel":
+        return fdi is None or int(fdi) in (16, 26)
+    return False
 
 
 def antagonist_local_vertices(ant_mesh, ant_labels, target: int):
@@ -1033,7 +1041,7 @@ class LearnedGenerator:
         labels = np.asarray(ctx.labels).copy()
         labels[np.isin(labels, list(ctx.excluded_donors) + [target.fdi])] = 0  # 预备体形态被磨改过，不当上下文
         canon = trimesh.Trimesh(np.asarray(ctx.mesh.vertices) @ rot.T, ctx.mesh.faces, process=False)
-        local = local_context_enabled() and prep is not None  # 只对预备体牙冠（缺失牙生成仍看整副牙弓，没在真实数据上评过）
+        local = local_context_enabled(target.fdi) and prep is not None  # 只对预备体牙冠（缺失牙生成仍看整副牙弓，没在真实数据上评过）
         fdi, pts, _ = _tooth_points(canon, labels, seed=0, require_border=not local)
         same_jaw = np.array([(f // 10 in (1, 2)) == (target.fdi // 10 in (1, 2)) for f in fdi], bool)
         fdi, pts = fdi[same_jaw], pts[same_jaw]
