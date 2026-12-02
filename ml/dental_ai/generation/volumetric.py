@@ -945,6 +945,9 @@ class _ContactField:
 
         dev = _resolve_device(device)
         self.dev = dev
+        self.h = float(h)
+        self.origin = np.asarray(origin, float)
+        self.true_idx = None
         # 方向和评分卡 crown_quality.proximal 完全一致：牙冠上部（最高处往下 4.5 mm）的中心 → 邻牙中心，水平投影。
         # 用整个牙冠中心时方向偏几度，斜着贴的接触面按评分卡量会差几百微米（45 号示例对 44：场里 0.03、评分卡 −0.44）
         zc = crown_loc_pts[:, 2]
@@ -1021,6 +1024,33 @@ class _ContactField:
         self.gate = gate  # 颈缘线以上一定高度、且在评分卡量的那一段里才算邻接区（不在牙龈高度上拉）
         self.gate_w = gate_w  # 拉的时候用的软门控（硬门控在门槛高度上拉出一道台阶）
         self.beyond = self.s > self.med
+
+    def setup_true(self, nb_dense_loc: np.ndarray):
+        """真实三维距离（评分卡没穿入时报的就是这个）：逐线比较在斜着贴的接触面上会把“同一格里错开零点几毫米”的两点
+        当成贴上（16 号示例对 17：格子里 −0.01，实际最近 0.07 mm）。在接触区附近一层薄板体素上预先量好到邻牙的距离。"""
+        import torch
+
+        sel = self.gate & self.beyond & torch.isfinite(self.near_v) & (self.s > self.near_v - 0.8) & (self.s < self.near_v + 0.3)
+        idx = sel.nonzero(as_tuple=True)
+        if not len(idx[0]):
+            return
+        q = torch.stack(idx, 1).double().cpu().numpy() * self.h + self.origin[None]
+        keep = nb_dense_loc @ self.ax > self.med - 1.0
+        if not keep.any():
+            return
+        d = cKDTree(nb_dense_loc[keep]).query(q, workers=-1, distance_upper_bound=1.5)[0]
+        self.true_idx = idx
+        self.true_d = torch.as_tensor(np.minimum(d, 9.0), dtype=torch.float32, device=self.dev)
+
+    def true_gap(self, phi):
+        """牙冠表面到邻牙的最小三维距离（近似）：表面内侧 0.3 mm 内的体素 x 上 d_邻牙(x) + phi(x)。"""
+        if self.true_idx is None:
+            return float("inf")
+        v = phi[self.true_idx]
+        m = (v < 0) & (v > -0.3)
+        if not bool(m.any()):
+            return float("inf")
+        return float((self.true_d[m] + v[m]).min())
 
     def gap(self, phi):
         """返回 (最小缝, 那条线的格号, 那条线上牙冠的 far)。"""
@@ -1216,6 +1246,9 @@ def rebuild_volume(
                     nb_pts = to_loc(np.asarray(trimesh.sample.sample_surface(nb, 20000, seed=0)[0]))
                     cfields[nfdi] = _ContactField(nb_pts, crown_pts, origin, h, shape, contact_gate.expand(shape),
                                                   gate_w=None if contact_w is None else contact_w.expand(shape))
+                    if os.environ.get("REBUILD_CONTACT_TRUE", "1") == "1":
+                        dense = to_loc(np.asarray(trimesh.sample.sample_surface(nb, int(np.clip(nb.area / 0.0009, 100_000, 400_000)), seed=1)[0]))
+                        cfields[nfdi].setup_true(dense)
             z_cap = float(origin[2] + 3.0 * h)
             del dm_g, w_up, u, s, target_t, phi_prep
             info["t_edt"] = round(time.time() - t0, 2)
@@ -1288,14 +1321,21 @@ def rebuild_volume(
                 cgrid = {}
                 for nfdi, cf in cfields.items():
                     # 保守限制下还留着缝（网格里 > 0.01 mm）：这颗邻牙逐级放宽到宽松限制（见 _ContactField.near_loose），贴上就停
+                    # 格子里贴上了但真实最近距离还 > true_tol（斜着贴的接触面）也接着放宽
                     loose = 0.0
-                    for loose in ((0.0, 0.35, 0.7, 1.0) if cf.near_loose is not None else (0.0,)):
+                    true_tol = float(os.environ.get("REBUILD_CONTACT_TRUE_TOL", "0.02"))
+                    tg = []
+                    # 细一点的台阶：0.35 → 0.7 一步跳过去时 10534 对 17 从缝 0.04 直接压进 0.13
+                    for loose in ((0.0, 0.35, 0.45, 0.55, 0.7, 0.85, 1.0) if cf.near_loose is not None else (0.0,)):
                         phi_c = cf.clip(phi_final, pen, loose=loose)
                         g_c = cf.gap(phi_c)[0]
-                        if not np.isfinite(g_c) or g_c <= 0.01:
+                        t_c = cf.true_gap(phi_c)
+                        tg.append(round(t_c, 3))
+                        if not np.isfinite(g_c) or (g_c <= 0.01 and not (t_c > true_tol and np.isfinite(t_c))):
                             break
                     phi_final = phi_c
                     del phi_c
+                    info.setdefault("contact_true", {})[str(nfdi)] = tg
                     inside = (phi_final < 0) & cf.beyond & torch.isfinite(cf.near_v)
                     mpen = float((cf.s - cf.near_v)[inside].max()) if bool(inside.any()) else float("nan")
                     cgrid[str(nfdi)] = (round(cf.gap(phi_final)[0], 3), round(mpen, 3), loose)
