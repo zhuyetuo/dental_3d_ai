@@ -339,9 +339,17 @@ def make_sample(fdi: np.ndarray, pts: np.ndarray, rim: np.ndarray, t: int, rng: 
                 prep_drop: float = 0.0):
     """挖掉第 t 颗牙。返回 ctx (N_CTX,3) mm、ctx_idx (N_CTX,)、目标类别、真牙点 (TOOTH_POINTS,3) mm、真牙边界点 (RIM_POINTS,3) mm、
     对颌点和法向 (N_ANT,6)、有没有对颌；坐标已平移到原点并统一左右。ant 是这个颌缓存的对颌点 (K,6)，没有就是 None。"""
+    import os
+
     target = int(fdi[t])
     keep = [i for i in range(len(fdi)) if i != t]
-    if drop and len(keep) > 3 and rng.random() < 0.35:  # 再随机去掉 1–2 颗（模拟多颗缺牙、对侧也缺）
+    if os.environ.get("TRAIN_CTX_LOCAL", "0") == "1":
+        # 只留相邻的两颗牙（两侧各最近的现存牙），和线上 CONTEXT_LOCAL 一样；训练时偶尔再去掉一侧（模拟只有一侧有邻牙）
+        k = local_neighbors(fdi[keep], target)
+        keep = [keep[int(j)] for j in k]
+        if drop and len(keep) == 2 and rng.random() < 0.1:
+            keep.pop(int(rng.integers(0, 2)))
+    elif drop and len(keep) > 3 and rng.random() < 0.35:  # 再随机去掉 1–2 颗（模拟多颗缺牙、对侧也缺）
         for i in rng.choice(keep, rng.integers(1, 3), replace=False):
             keep.remove(int(i))
     ctx, ctx_idx, origin = build_context(fdi[keep], pts[keep], target, rng)

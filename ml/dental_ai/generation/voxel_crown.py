@@ -932,7 +932,16 @@ class VoxelRefinedGenerator:
         if target.fdi not in self.TEETH or prep is None or len(prep.faces) < 20:
             return self._gen_base(ctx, target, margin, prep)
         try:
-            return self._generate(ctx, target, margin, prep)
+            try:
+                return self._generate(ctx, target, margin, prep)
+            except RuntimeError as exc:  # 显存不够（和训练 / 别的任务共用一块卡）：清一下缓存再试一次，不行再退回
+                if "out of memory" not in str(exc).lower():
+                    raise
+                import torch
+
+                print(f"[voxel] {target.fdi} 显存不够，清缓存重试一次", flush=True)
+                torch.cuda.empty_cache()
+                return self._generate(ctx, target, margin, prep)
         except Exception as exc:  # noqa: BLE001
             import traceback
 

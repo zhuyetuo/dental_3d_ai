@@ -49,7 +49,11 @@ x-backend-common: &backend-common
     PREP_OUTER: learned
     PREP_OUTER_STYLE: natural
     # 预备体牙冠外表面的形状模型：看着颈缘线出整体形状（11-23 预备体评分卡：真值颈缘线时整体形状误差 0.256 → 0.234 mm，70% 的牙变好，咬合、高度、贴合不变）；去掉这一行就和缺失牙用同一个
-    PREP_SHAPE_MODEL: /models/generation/toothgen_ctx.pt
+    # 12-02 起换成只看邻牙训的版本（训练时上下文只留两侧各最近的现存牙，TRAIN_CTX_LOCAL=1，从 toothgen_ctx 接着训 8 轮）：
+    # 只给邻牙时验证集 0.741 → 0.273 mm；线上示例离原牙 46 0.315 → 0.287、45 0.306 → 0.266（原来看整副牙弓），16 不变
+    PREP_SHAPE_MODEL: /models/generation/toothgen_local.pt
+    # 预备体牙冠只看相邻两颗牙 + 对颌 3 颗 + 预备体 + 颈缘线（所有牙位）；换回 toothgen_ctx 时改成 voxel（只 16 / 26）
+    CONTEXT_LOCAL: "1"
     # 预备体牙冠外表面 9 通道残差直线流模型（12-01 起，方案 A）。12-02 按用户要求换回之前的底座，先注释掉；要切回把下面四行（连同上面
     # RADIAL_SMOOTH 0.2、RADIAL_DETAIL_GAIN 1.25）恢复，并注释掉 PREP_VOXEL_MODEL。真实病例 30 例对比见 docs/HANDOFF.md 3.2
     # PREP_OUTER_MODEL: /models/generation/radial_exp3_dmrf.pt

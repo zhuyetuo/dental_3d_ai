@@ -267,6 +267,18 @@ CrownFusion 30 例（都是 16 号，完整流程、同一套后处理，轮廓 
   再在真实数据上评。另外，线上 16 号示例（模拟预备体、和原牙比）上旧底座 0.425 / 只看邻牙 0.412，比残差流 0.234 差；
   真实病例（技师牙冠）上旧底座好得多，按用户的要求以真实数据为准。
 
+### 3.4 形状模型按“只留邻牙”重训（2026-12-02，toothgen_local.pt，上线）
+
+- 训练：`TRAIN_CTX_LOCAL=1`（`make_sample` 只留两侧各最近的现存牙，10% 再去掉一侧），从 toothgen_ctx 接着训 8 轮，其余参数同 11-25
+  （`--cache data/gen_cache/train bite crownfusion_train_prep --template dome --batch-size 32 --lr 2e-4 --antagonist --refine --clear-weight 1.0
+  --margin --soft-refine --prep --extent-weight 1.0 --ctx-refine`），约 55 分钟。脚本见 runs/shape_local。
+- 验证集（只给邻牙）：起点 0.741 → 0.273 mm（旧模型看整副牙弓 0.274）。
+- 线上示例离原牙（均值 mm，看整副牙弓的旧模型 → 只看邻牙的新模型）：46 0.315 → 0.287、45 0.306 → 0.266、16 0.410 → 0.412。
+- 真实病例 30 例（16 号）完整流程：和旧模型一样（体素路主导形状），可打印 30/30。
+- 上线配置：`PREP_SHAPE_MODEL=toothgen_local.pt`、`CONTEXT_LOCAL=1`（所有牙位只看邻牙 + 对颌 3 颗 + 预备体 + 颈缘线）。
+  换回 toothgen_ctx 时要把 CONTEXT_LOCAL 改回 voxel，否则其他牙位会变差（46 0.443）。
+- 之前偶发的体素路退回是显存不够（并行评测时）；现在清缓存重试一次，再不行写警告。
+
 ## 4. 工具和脚本（`scripts/gpu/prep_tools/`）
 
 | 脚本 | 用途 |
