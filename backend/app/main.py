@@ -50,6 +50,41 @@ def health() -> dict:
     return {"ok": True}
 
 
+def _splineseg_url() -> str:
+    return (
+        os.environ.get("SPLINESEG_URL")
+        or os.environ.get("SEGMENTER_FUSION_URL")
+        or "http://splineseg:8002"
+    ).rstrip("/")
+
+
+@app.get("/api/gpu/splineseg")
+def splineseg_status() -> dict:
+    import urllib.request
+
+    url = f"{_splineseg_url()}/health"
+    try:
+        with urllib.request.urlopen(url, timeout=3) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        return {"available": True, **data}
+    except Exception as exc:  # noqa: BLE001
+        return {"available": False, "loaded": False, "gpu_mb": 0, "error": str(exc)}
+
+
+@app.post("/api/gpu/splineseg/release")
+def splineseg_release() -> dict:
+    import urllib.request
+
+    url = f"{_splineseg_url()}/unload"
+    try:
+        req = urllib.request.Request(url, data=b"", method="POST")
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        return {"available": True, **data}
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=502, detail=f"无法释放 splineseg 显存：{exc}") from exc
+
+
 @app.post("/api/cases", status_code=201)
 async def create_case(
     jaw: Literal["upper", "lower"] = Form(...),

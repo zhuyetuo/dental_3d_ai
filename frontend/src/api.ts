@@ -128,4 +128,14 @@ export const api = {
   exportUrl: (id: string, version?: string) => `/api/cases/${id}/export.stl${version ? `?v=${encodeURIComponent(version)}` : ""}`,
   fileUrl: (id: string, path: string, version?: string) =>
     `/api/cases/${id}/files/${path}${version ? `?v=${encodeURIComponent(version)}` : ""}`,
+  splinesegStatus: () => fetch("/api/gpu/splineseg").then((r) => json<SplinesegStatus>(r)),
+  releaseSplineseg: () => fetch("/api/gpu/splineseg/release", { method: "POST" }).then((r) => json<SplinesegStatus>(r)),
 };
+
+export interface SplinesegStatus {
+  available: boolean;
+  loaded: boolean;
+  gpu_mb?: number;
+  device?: string;
+  error?: string;
+}
