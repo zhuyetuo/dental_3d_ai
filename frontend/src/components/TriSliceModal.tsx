@@ -183,6 +183,59 @@ function computeLocalSliceMetrics(pred: Float32Array, gt: Float32Array, axIdx: 0
   };
 }
 
+interface LayerVis {
+  pred: boolean;
+  gt: boolean;
+  prep: boolean;
+  ant: boolean;
+}
+
+/** 用 0.25 mm 网格哈希快速拆分线段：距离 ref <= tolMm 的判为“重合”（亮绿），其余判为“独有/偏离”。 */
+function splitOverlap(segs: Float32Array, ref: Float32Array, tolMm = 0.15): { match: Float32Array; diff: Float32Array } {
+  if (!segs.length || !ref.length) return { match: new Float32Array(0), diff: segs };
+  const cell = 0.25;
+  const inv = 1 / cell;
+  const grid = new Map<string, number[]>();
+  for (let i = 0; i < ref.length; i += 4) {
+    const mu = 0.5 * (ref[i] + ref[i + 2]);
+    const mv = 0.5 * (ref[i + 1] + ref[i + 3]);
+    const key = `${Math.floor(mu * inv)},${Math.floor(mv * inv)}`;
+    let arr = grid.get(key);
+    if (!arr) {
+      arr = [];
+      grid.set(key, arr);
+    }
+    arr.push(mu, mv);
+  }
+  const tol2 = tolMm * tolMm;
+  const match: number[] = [];
+  const diff: number[] = [];
+  for (let i = 0; i < segs.length; i += 4) {
+    const u1 = segs[i], v1 = segs[i + 1], u2 = segs[i + 2], v2 = segs[i + 3];
+    const mu = 0.5 * (u1 + u2);
+    const mv = 0.5 * (v1 + v2);
+    const gx = Math.floor(mu * inv);
+    const gy = Math.floor(mv * inv);
+    let hit = false;
+    outer: for (let dx = -1; dx <= 1; dx++) {
+      for (let dy = -1; dy <= 1; dy++) {
+        const arr = grid.get(`${gx + dx},${gy + dy}`);
+        if (!arr) continue;
+        for (let k = 0; k < arr.length; k += 2) {
+          const du = mu - arr[k], dv = mv - arr[k + 1];
+          if (du * du + dv * dv <= tol2) {
+            hit = true;
+            break outer;
+          }
+        }
+      }
+    }
+    if (hit) match.push(u1, v1, u2, v2);
+    else diff.push(u1, v1, u2, v2);
+  }
+  return { match: Float32Array.from(match), diff: Float32Array.from(diff) };
+}
+
 function drawSliceCanvas(
   canvas: HTMLCanvasElement,
   axIdx: 0 | 1 | 2,
@@ -192,6 +245,7 @@ function drawSliceCanvas(
   ant: Float32Array,
   boundsMin: number[],
   boundsMax: number[],
+  vis: LayerVis,
 ) {
   const ctx = canvas.getContext("2d");
   if (!ctx) return;
@@ -258,10 +312,19 @@ function drawSliceCanvas(
     ctx.restore();
   };
 
-  drawFlat(ant, "rgba(148, 163, 184, 0.55)", 1.2, [4, 3]);
-  drawFlat(prep, "rgba(233, 220, 203, 0.72)", 1.3, [3, 2]);
-  drawFlat(gt, "#ffc857", 2.1);
-  drawFlat(pred, "#19d3e6", 2.1);
+  if (vis.ant) drawFlat(ant, "rgba(148, 163, 184, 0.55)", 1.2, [4, 3]);
+  if (vis.prep) drawFlat(prep, "rgba(233, 220, 203, 0.72)", 1.3, [3, 2]);
+  if (vis.pred && vis.gt && pred.length > 0 && gt.length > 0) {
+    // 明确区分三类：亮绿=两者重合(≤0.15mm)，金色=仅原始牙(偏离/缺失)，青色=仅生成牙(偏离/独有)
+    const pSplit = splitOverlap(pred, gt, 0.15);
+    const gSplit = splitOverlap(gt, pred, 0.15);
+    drawFlat(gSplit.diff, "#ffc857", 2.2);
+    drawFlat(pSplit.diff, "#19d3e6", 2.2);
+    drawFlat(pSplit.match, "#22c55e", 2.5);
+  } else {
+    if (vis.gt) drawFlat(gt, "#ffc857", 2.2);
+    if (vis.pred) drawFlat(pred, "#19d3e6", 2.2);
+  }
 
   const barPx = 2 * scale;
   ctx.fillStyle = "rgba(226, 232, 240, 0.78)";
@@ -287,6 +350,7 @@ export function TriSliceModal({ caseId, fdis, generatedFiles, originalFiles, ant
   const [coords, setCoords] = useState<{ x: number; y: number; z: number } | null>(null);
   const [syncPct, setSyncPct] = useState(50);
   const [playing, setPlaying] = useState(false);
+  const [vis, setVis] = useState<LayerVis>({ pred: true, gt: true, prep: true, ant: true });
   const [loading, setLoading] = useState(true);
   const [err, setErr] = useState<string | null>(null);
   const canvasRefs = useRef<Record<"x" | "y" | "z", HTMLCanvasElement | null>>({ x: null, y: null, z: null });
@@ -410,10 +474,10 @@ export function TriSliceModal({ caseId, fdis, generatedFiles, originalFiles, ant
       const cv = canvasRefs.current[key];
       const sl = liveSlices[key];
       if (cv && sl) {
-        drawSliceCanvas(cv, idx, sl.pred, sl.gt, sl.prep, sl.ant, meshes.boundsMin, meshes.boundsMax);
+        drawSliceCanvas(cv, idx, sl.pred, sl.gt, sl.prep, sl.ant, meshes.boundsMin, meshes.boundsMax, vis);
       }
     }
-  }, [meshes, liveSlices]);
+  }, [meshes, liveSlices, vis]);
 
   const btnStyle: React.CSSProperties = {
     width: "auto",
@@ -479,11 +543,24 @@ export function TriSliceModal({ caseId, fdis, generatedFiles, originalFiles, ant
           </button>
         </div>
 
-        <div style={{ display: "flex", gap: 16, flexWrap: "wrap", margin: "10px 0", fontSize: 12, color: "#cbd5e1" }}>
-          <span><i style={{ display: "inline-block", width: 14, height: 3, background: "#19d3e6", verticalAlign: "middle", marginRight: 5 }} />生成牙冠</span>
-          <span><i style={{ display: "inline-block", width: 14, height: 3, background: "#ffc857", verticalAlign: "middle", marginRight: 5 }} />原始牙 / 技师牙冠</span>
-          <span><i style={{ display: "inline-block", width: 14, height: 2, borderTop: "2px dashed #e9dccb", verticalAlign: "middle", marginRight: 5 }} />预备体</span>
-          <span><i style={{ display: "inline-block", width: 14, height: 2, borderTop: "2px dashed #94a3b8", verticalAlign: "middle", marginRight: 5 }} />对颌牙</span>
+        <div style={{ display: "flex", gap: 14, flexWrap: "wrap", alignItems: "center", margin: "10px 0", fontSize: 12, color: "#cbd5e1" }}>
+          <span><i style={{ display: "inline-block", width: 14, height: 3, background: "#22c55e", verticalAlign: "middle", marginRight: 5 }} />重合贴合 (≤0.15mm)</span>
+          <label style={{ display: "inline-flex", alignItems: "center", gap: 4, margin: 0, cursor: "pointer" }}>
+            <input type="checkbox" checked={vis.pred} onChange={(e) => setVis((v) => ({ ...v, pred: e.target.checked }))} />
+            <i style={{ display: "inline-block", width: 14, height: 3, background: "#19d3e6" }} />仅生成牙
+          </label>
+          <label style={{ display: "inline-flex", alignItems: "center", gap: 4, margin: 0, cursor: "pointer" }}>
+            <input type="checkbox" checked={vis.gt} onChange={(e) => setVis((v) => ({ ...v, gt: e.target.checked }))} />
+            <i style={{ display: "inline-block", width: 14, height: 3, background: "#ffc857" }} />仅原始牙
+          </label>
+          <label style={{ display: "inline-flex", alignItems: "center", gap: 4, margin: 0, cursor: "pointer" }}>
+            <input type="checkbox" checked={vis.prep} onChange={(e) => setVis((v) => ({ ...v, prep: e.target.checked }))} />
+            <i style={{ display: "inline-block", width: 14, height: 2, borderTop: "2px dashed #e9dccb" }} />预备体
+          </label>
+          <label style={{ display: "inline-flex", alignItems: "center", gap: 4, margin: 0, cursor: "pointer" }}>
+            <input type="checkbox" checked={vis.ant} onChange={(e) => setVis((v) => ({ ...v, ant: e.target.checked }))} />
+            <i style={{ display: "inline-block", width: 14, height: 2, borderTop: "2px dashed #94a3b8" }} />对颌牙
+          </label>
           {summary && summary.cusp_max_diff_mm !== null && (
             <span style={{ marginLeft: "auto", color: Math.abs(summary.cusp_max_diff_mm) > 0.3 ? "#fca5a5" : "#86efac" }}>
               牙尖最高点差 ΔZ：{summary.cusp_max_diff_mm >= 0 ? "+" : ""}{summary.cusp_max_diff_mm.toFixed(2)} mm · 顶部 5% 高度差：{summary.cusp_p95_diff_mm! >= 0 ? "+" : ""}{summary.cusp_p95_diff_mm!.toFixed(2)} mm
