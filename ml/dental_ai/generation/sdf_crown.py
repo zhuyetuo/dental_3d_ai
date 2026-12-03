@@ -252,13 +252,13 @@ def sdf_loss(pred: "torch.Tensor", gt: "torch.Tensor", w_tri: float = 0.35) -> "
     import torch.nn.functional as F
 
     near = (gt.abs() < 0.8).float()
-    # 牙尖高 Z 区域加权：每个样本顶部 30% 高度带的近表面权重提升 2.5 倍，防止牙尖被抹矮
-    z_idx = torch.linspace(0.0, 1.0, gt.shape[-1], device=gt.device, dtype=gt.dtype).view(1, 1, 1, 1, -1)
-    occ_z = ((gt < 0).float().amax(dim=(2, 3), keepdim=True))
-    z_top = (occ_z * z_idx).amax(dim=-1, keepdim=True).clamp(min=0.35)
-    z_bot = (occ_z * z_idx + (1.0 - occ_z)).amin(dim=-1, keepdim=True)
-    z_rel = (z_idx - z_bot) / (z_top - z_bot).clamp(min=0.1)
-    cusp_boost = 1.0 + 1.5 * (z_rel > 0.7).float() * near
+    # 牙尖高 Y 区域加权（vox_cache 坐标系中 Y 轴 dim=3 为咬合朝上）：顶部 30% 高度带近表面权重 2.5x，防止牙尖被抹矮
+    y_idx = torch.linspace(0.0, 1.0, gt.shape[3], device=gt.device, dtype=gt.dtype).view(1, 1, 1, -1, 1)
+    occ_y = ((gt < 0).float().amax(dim=(2, 4), keepdim=True))
+    y_top = (occ_y * y_idx).amax(dim=3, keepdim=True).clamp(min=0.35)
+    y_bot = (occ_y * y_idx + (1.0 - occ_y)).amin(dim=3, keepdim=True)
+    y_rel = (y_idx - y_bot) / (y_top - y_bot).clamp(min=0.1)
+    cusp_boost = 1.0 + 1.5 * (y_rel > 0.7).float() * near
 
     w = (1.0 + 4.0 * near) * cusp_boost
     l_l1 = (w * (pred - gt).abs()).mean()
@@ -286,7 +286,7 @@ def sdf_loss(pred: "torch.Tensor", gt: "torch.Tensor", w_tri: float = 0.35) -> "
     return total
 
 
-def train(cache_dir: Path, val_dir: Path, out: Path, epochs: int = 8, batch: int = 4, lr: float = 3e-4, f0: int = 32, max_train: int | None = None):
+def train(cache_dir: Path, val_dir: Path, out: Path, epochs: int = 8, batch: int = 4, lr: float = 3e-4, f0: int = 32, max_train: int | None = None, init_ckpt: Path | None = None, w_tri: float = 0.35):
     import torch
     from torch.utils.data import DataLoader
 
@@ -301,6 +301,10 @@ def train(cache_dir: Path, val_dir: Path, out: Path, epochs: int = 8, batch: int
     va_dl = DataLoader(_SdfDS(va_files, False), batch_size=batch, shuffle=False, num_workers=2)
 
     model = build_sdf_unet(f0).to(device)
+    if init_ckpt is not None and init_ckpt.exists():
+        ck = torch.load(init_ckpt, map_location=device, weights_only=False)
+        model.load_state_dict(ck["state"])
+        print(json.dumps({"warm_start": str(init_ckpt), "w_tri": w_tri}), flush=True)
     opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=lr, total_steps=epochs * len(tr_dl), pct_start=0.05)
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -321,7 +325,7 @@ def train(cache_dir: Path, val_dir: Path, out: Path, epochs: int = 8, batch: int
             x, y = build_batch(b)
             with torch.autocast("cuda", dtype=torch.bfloat16):
                 pred = model(x)
-                loss = sdf_loss(pred.float(), y)
+                loss = sdf_loss(pred.float(), y, w_tri=w_tri)
             opt.zero_grad(set_to_none=True)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -498,9 +502,11 @@ def main() -> None:
     t.add_argument("--lr", type=float, default=3e-4)
     t.add_argument("--f0", type=int, default=32)
     t.add_argument("--max-train", type=int, default=None)
+    t.add_argument("--init", type=Path, default=None, help="可选：从已有权重热启动微调")
+    t.add_argument("--w-tri", type=float, default=0.35, help="三轴 2D 剖面损失权重")
     args = p.parse_args()
     if args.cmd == "train":
-        train(args.cache, args.val, args.out, args.epochs, args.batch, args.lr, args.f0, args.max_train)
+        train(args.cache, args.val, args.out, args.epochs, args.batch, args.lr, args.f0, args.max_train, args.init, args.w_tri)
 
 
 if __name__ == "__main__":
