@@ -51,22 +51,39 @@ def health() -> dict:
     return {"ok": True}
 
 
-def _splineseg_url() -> str:
-    return (
-        os.environ.get("SPLINESEG_URL")
-        or os.environ.get("SEGMENTER_FUSION_URL")
-        or "http://splineseg:8002"
-    ).rstrip("/")
+def _splineseg_urls() -> list[str]:
+    cand = [
+        os.environ.get("SPLINESEG_URL"),
+        "http://splineseg:8002",
+        os.environ.get("SEGMENTER_FUSION_URL"),
+    ]
+    out: list[str] = []
+    for u in cand:
+        if u:
+            u = u.rstrip("/")
+            if u not in out:
+                out.append(u)
+    return out
+
+
+def _splineseg_request(path: str, method: str = "GET", timeout: int = 3) -> dict:
+    import urllib.request
+
+    last_err: Exception | None = None
+    for base in _splineseg_urls():
+        try:
+            req = urllib.request.Request(f"{base}{path}", data=b"" if method == "POST" else None, method=method)
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except Exception as exc:  # noqa: BLE001
+            last_err = exc
+    raise RuntimeError(str(last_err))
 
 
 @app.get("/api/gpu/splineseg")
 def splineseg_status() -> dict:
-    import urllib.request
-
-    url = f"{_splineseg_url()}/health"
     try:
-        with urllib.request.urlopen(url, timeout=3) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
+        data = _splineseg_request("/health", "GET", timeout=3)
         return {"available": True, **data}
     except Exception as exc:  # noqa: BLE001
         return {"available": False, "loaded": False, "gpu_mb": 0, "error": str(exc)}
@@ -74,13 +91,8 @@ def splineseg_status() -> dict:
 
 @app.post("/api/gpu/splineseg/release")
 def splineseg_release() -> dict:
-    import urllib.request
-
-    url = f"{_splineseg_url()}/unload"
     try:
-        req = urllib.request.Request(url, data=b"", method="POST")
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
+        data = _splineseg_request("/unload", "POST", timeout=15)
         return {"available": True, **data}
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(status_code=502, detail=f"无法释放 splineseg 显存：{exc}") from exc
