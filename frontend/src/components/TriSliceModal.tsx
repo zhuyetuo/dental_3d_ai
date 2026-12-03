@@ -285,6 +285,8 @@ export function TriSliceModal({ caseId, fdis, generatedFiles, originalFiles, ant
   const [meshes, setMeshes] = useState<LoadedMeshes | null>(null);
   const [summary, setSummary] = useState<TriSliceResponse["summary"]>(null);
   const [coords, setCoords] = useState<{ x: number; y: number; z: number } | null>(null);
+  const [syncPct, setSyncPct] = useState(50);
+  const [playing, setPlaying] = useState(false);
   const [loading, setLoading] = useState(true);
   const [err, setErr] = useState<string | null>(null);
   const canvasRefs = useRef<Record<"x" | "y" | "z", HTMLCanvasElement | null>>({ x: null, y: null, z: null });
@@ -320,6 +322,8 @@ export function TriSliceModal({ caseId, fdis, generatedFiles, originalFiles, ant
           ? [Math.max(pred.bmax[0], gt.bmax[0]), Math.max(pred.bmax[1], gt.bmax[1]), Math.max(pred.bmax[2], gt.bmax[2])]
           : [...pred.bmax];
         setMeshes({ pred, gt, prep, ant, boundsMin: bmin, boundsMax: bmax });
+        setSyncPct(50);
+        setPlaying(false);
         setCoords({
           x: Number((0.5 * (bmin[0] + bmax[0])).toFixed(2)),
           y: Number((0.5 * (bmin[1] + bmax[1])).toFixed(2)),
@@ -341,6 +345,40 @@ export function TriSliceModal({ caseId, fdis, generatedFiles, originalFiles, ant
       cancelled = true;
     };
   }, [caseId, fdi, generatedFiles, originalFiles, antagonistFile, version]);
+
+  const applySyncPct = (pct: number) => {
+    setSyncPct(pct);
+    if (!meshes) return;
+    const t = pct / 100;
+    setCoords({
+      x: Number((meshes.boundsMin[0] + (meshes.boundsMax[0] - meshes.boundsMin[0]) * t).toFixed(2)),
+      y: Number((meshes.boundsMin[1] + (meshes.boundsMax[1] - meshes.boundsMin[1]) * t).toFixed(2)),
+      z: Number((meshes.boundsMin[2] + (meshes.boundsMax[2] - meshes.boundsMin[2]) * t).toFixed(2)),
+    });
+  };
+
+  useEffect(() => {
+    if (!playing || !meshes) return;
+    let raf = 0;
+    let last = performance.now();
+    const tick = (now: number) => {
+      const dt = (now - last) / 1000;
+      last = now;
+      setSyncPct((prev) => {
+        const next = (prev + dt * 18) % 100;
+        const t = next / 100;
+        setCoords({
+          x: Number((meshes.boundsMin[0] + (meshes.boundsMax[0] - meshes.boundsMin[0]) * t).toFixed(2)),
+          y: Number((meshes.boundsMin[1] + (meshes.boundsMax[1] - meshes.boundsMin[1]) * t).toFixed(2)),
+          z: Number((meshes.boundsMin[2] + (meshes.boundsMax[2] - meshes.boundsMin[2]) * t).toFixed(2)),
+        });
+        return next;
+      });
+      raf = requestAnimationFrame(tick);
+    };
+    raf = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(raf);
+  }, [playing, meshes]);
 
   // 实时计算当前 X / Y / Z 三层轮廓与局部误差（纯前端 < 2 ms）
   const liveSlices = useMemo(() => {
@@ -457,6 +495,53 @@ export function TriSliceModal({ caseId, fdis, generatedFiles, originalFiles, ant
         {err && <p className="error">{err}</p>}
 
         {meshes && coords && liveSlices && (
+          <>
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              gap: 12,
+              background: "#0b1322",
+              border: "1px solid #1e293b",
+              borderRadius: 8,
+              padding: "8px 12px",
+              marginBottom: 12,
+            }}
+          >
+            <b style={{ fontSize: 12, whiteSpace: "nowrap" }}>三轴同步滑动</b>
+            <input
+              type="range"
+              min={0}
+              max={100}
+              step={0.2}
+              value={syncPct}
+              onChange={(e) => {
+                setPlaying(false);
+                applySyncPct(Number(e.target.value));
+              }}
+              style={{ flex: 1, margin: 0 }}
+            />
+            <span style={{ fontSize: 12, fontFamily: "monospace", color: "#38bdf8", minWidth: 46, textAlign: "right" }}>
+              {syncPct.toFixed(1)}%
+            </span>
+            <button
+              type="button"
+              style={playing ? { ...btnStyle, background: "#0e7490", borderColor: "#22d3ee", color: "#ecfeff" } : btnStyle}
+              onClick={() => setPlaying((p) => !p)}
+            >
+              {playing ? "暂停扫描" : "自动扫描"}
+            </button>
+            <button
+              type="button"
+              style={btnStyle}
+              onClick={() => {
+                setPlaying(false);
+                applySyncPct(50);
+              }}
+            >
+              全部居中
+            </button>
+          </div>
           <div style={{ display: "grid", gridTemplateColumns: "repeat(3, minmax(0, 1fr))", gap: 12 }}>
             {AXIS_META.map(({ key, idx, title, plane, hint }) => {
               const axSum: SliceAxisSummary | undefined = summary?.axes[key];
@@ -525,6 +610,7 @@ export function TriSliceModal({ caseId, fdis, generatedFiles, originalFiles, ant
               );
             })}
           </div>
+          </>
         )}
       </div>
     </div>
