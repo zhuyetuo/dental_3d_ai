@@ -1068,7 +1068,18 @@ class _ContactField:
                 hi[a] = (ii[a] + 1).clamp(0, n - 1)
                 g2 = g2 + ((phi[tuple(hi)] - phi[tuple(lo)]) / (2.0 * self.h)) ** 2
             vm = vm / g2.sqrt().clamp(min=1.0)
-        return float((self.true_d[m] + vm).min())
+        vals = self.true_d[m] + vm
+        j = int(torch.argmin(vals))
+        self.true_at = tuple(t[m][j] for t in self.true_idx)  # 真实最近点所在体素（grow_true 用）
+        return float(vals[j])
+
+    def grow_true(self, phi, amount: float):
+        """在上一次 true_gap 找到的真实最近点那条线上往邻牙拉 amount：格子比较说已经越过（斜面上的假越过）时
+        前面按格子缝拉的那步不拉，牙冠在真实最近点那里根本没长到（46 号示例对 47：放宽到头还隔 0.034）。"""
+        at = getattr(self, "true_at", None)
+        if at is None:
+            return phi
+        return self.grow(phi, int(self.idx[at]), float(self.s[at]), amount)
 
     def gap(self, phi):
         """返回 (最小缝, 那条线的格号, 那条线上牙冠的 far)。"""
@@ -1342,7 +1353,12 @@ def rebuild_volume(
                 mesh_fb = bool(cfields) and os.environ.get("REBUILD_CONTACT_MESH", "1") == "1"
                 mesh_tol = float(os.environ.get("REBUILD_CONTACT_MESH_TOL", "0.03"))
                 true_tol = float(os.environ.get("REBUILD_CONTACT_TRUE_TOL", "0.02"))
-                levels_full = (0.0, 0.35, 0.45, 0.55, 0.6, 0.65, 0.7, 0.775, 0.85, 0.925, 1.0)
+                # 放宽到头（1.0）后真实距离还有缝：格子比较在斜面上报的“越过”是假的（46 号示例对 47：格子里越过 0.11、
+                # 实际还隔 0.034），再允许格子上多越过几级；真不真压进由真实距离和网格回量把关。REBUILD_CONTACT_EXTRA=0 关
+                extra_max = float(os.environ.get("REBUILD_CONTACT_EXTRA", "0.12"))
+                grow_true_on = os.environ.get("REBUILD_CONTACT_GROW_TRUE", "1") == "1"
+                levels_full = tuple((lv, 0.0) for lv in (0.0, 0.35, 0.45, 0.55, 0.6, 0.65, 0.7, 0.775, 0.85, 0.925, 1.0)) + tuple(
+                    (1.0, e) for e in (0.02, 0.04, 0.06, 0.08, 0.1, 0.12) if e <= extra_max + 1e-9)
                 phi_pre = phi_final
                 del phi_final
                 bias: dict = {}
@@ -1358,22 +1374,36 @@ def rebuild_volume(
                         tol_n = true_tol - bias.get(nfdi, 0.0)
                         tg = []
                         # 细台阶：0.35 → 0.7 一步跳过去时 10534 对 17 从缝 0.04 直接压进 0.13
-                        levels = levels_full if cf.near_loose is not None else (0.0,)
-                        for loose in levels:
-                            phi_c = cf.clip(phi_final, pen, loose=loose)
+                        levels = levels_full if cf.near_loose is not None else ((0.0, 0.0),)
+                        for loose, extra in levels:
+                            phi_c = cf.clip(phi_final, pen + extra, loose=loose)
                             g_c = cf.gap(phi_c)[0]
                             t_c = cf.true_gap(phi_c)
                             tg.append(round(t_c, 3))
                             if not np.isfinite(g_c) or (g_c <= 0.01 and not (t_c > tol_n and np.isfinite(t_c))):
                                 break
+                        # 放宽到头真实距离还有缝：在真实最近点那里按缺的量拉（见 grow_true），再按同一级限制，最多 3 轮
+                        grew = False
+                        if grow_true_on and cf.near_loose is not None:
+                            for _ in range(3):
+                                if not (np.isfinite(t_c) and t_c > tol_n and np.isfinite(g_c) and g_c <= 0.01):
+                                    break
+                                # 只补缺的量（多补 0.03 时 46 号示例对 47 从缝 0.034 拉成压进 0.07）
+                                phi_final = cf.grow_true(phi_final, max(t_c - tol_n, 0.01))
+                                grew = True
+                                phi_c = cf.clip(phi_final, pen + extra, loose=loose)
+                                g_c = cf.gap(phi_c)[0]
+                                t_c = cf.true_gap(phi_c)
+                                tg.append(round(t_c, 3))
                         phi_final = phi_c
-                        stopped[nfdi] = (loose, t_c)
+                        # moved：放宽过或拉过（压进时只有这种才值得重来）
+                        stopped[nfdi] = ((loose, extra), t_c, grew or (loose, extra) != levels[0])
                         ctrue_raw[str(nfdi)] = round(cf.true_gap(phi_c, norm=False), 3)
                         del phi_c
                         ctrue[str(nfdi)] = tg
                         inside = (phi_final < 0) & cf.beyond & torch.isfinite(cf.near_v)
                         mpen = float((cf.s - cf.near_v)[inside].max()) if bool(inside.any()) else float("nan")
-                        cgrid[str(nfdi)] = (round(cf.gap(phi_final)[0], 3), round(mpen, 3), loose)
+                        cgrid[str(nfdi)] = (round(cf.gap(phi_final)[0], 3), round(mpen, 3), loose, extra)
                     phi_final[:2, :, :] = 1.0
                     phi_final[-2:, :, :] = 1.0
                     phi_final[:, :2, :] = 1.0
@@ -1424,9 +1454,13 @@ def rebuild_volume(
                         fb_pick = (sc, cand, kind, eul, nf, part)
                     redo = False
                     for k, g in gm.items():
-                        lv, t_c = stopped[k]
-                        if g > mesh_tol and np.isfinite(t_c) and lv < levels_full[-1] and cfields[k].near_loose is not None:
+                        lv, t_c, moved = stopped[k]
+                        if g > mesh_tol and np.isfinite(t_c) and (grow_true_on or lv != levels_full[-1]) and cfields[k].near_loose is not None:
                             bias[k] = bias.get(k, 0.0) + (g - t_c if attempt == 0 else g - true_tol)
+                            redo = True
+                        elif g < -mesh_tol and moved and bias.get(k, 0.0) > -0.3:
+                            # 压进：反过来把停止阈值往上抬（少放宽、少拉）
+                            bias[k] = bias.get(k, 0.0) + g
                             redo = True
                     if not redo:
                         break
