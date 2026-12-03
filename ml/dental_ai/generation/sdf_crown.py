@@ -26,6 +26,12 @@ from .voxel_crown import HALF, N_PREP, R_DATA, crop_center
 GRID = 96
 SPAN = 2.0 * HALF  # 20.0 mm
 VOX = SPAN / GRID  # ~0.2083 mm
+
+
+def set_grid(grid: int) -> None:
+    global GRID, VOX
+    GRID = int(grid)
+    VOX = SPAN / GRID
 TRUNC = 2.5  # mm
 IN_TRUNC = 5.0  # mm
 
@@ -285,14 +291,33 @@ def sdf_loss(pred: "torch.Tensor", gt: "torch.Tensor", w_tri: float = 0.35) -> "
     return total
 
 
-def train(cache_dir: Path, val_dir: Path, out: Path, epochs: int = 8, batch: int = 4, lr: float = 3e-4, f0: int = 32, max_train: int | None = None, init_ckpt: Path | None = None, w_tri: float = 0.35):
+def train(
+    cache_dir: Path,
+    val_dir: Path,
+    out: Path,
+    epochs: int = 8,
+    batch: int = 4,
+    lr: float = 3e-4,
+    f0: int = 32,
+    max_train: int | None = None,
+    init_ckpt: Path | None = None,
+    w_tri: float = 0.35,
+    grid: int = 96,
+    extra_cache: Path | None = None,
+    multi_tooth: bool = False,
+):
     import torch
     from torch.utils.data import DataLoader
 
+    set_grid(grid)
     device = torch.device("cuda")
     tr_files = sorted(cache_dir.glob("*.npz"))
     if max_train:
         tr_files = tr_files[:max_train]
+    if extra_cache is not None and extra_cache.exists():
+        extra_files = sorted(extra_cache.glob("*.npz"))
+        tr_files = tr_files + extra_files
+        multi_tooth = True
     va_files = sorted(val_dir.glob("*.npz"))[:200]
     print(json.dumps({"train": len(tr_files), "val": len(va_files), "grid": GRID, "vox_mm": round(VOX, 4), "f0": f0}), flush=True)
 
@@ -352,7 +377,7 @@ def train(cache_dir: Path, val_dir: Path, out: Path, epochs: int = 8, batch: int
         if va_l1 < best_val:
             best_val = va_l1
             tmp = out.with_suffix(".tmp")
-            torch.save({"state": model.state_dict(), "f0": f0, "grid": GRID, "epoch": ep, "val": row}, tmp)
+            torch.save({"state": model.state_dict(), "f0": f0, "grid": GRID, "multi_tooth": multi_tooth, "epoch": ep, "val": row}, tmp)
             tmp.replace(out)
 
 
@@ -360,6 +385,7 @@ def load_sdf_model(path: Path, device: str = "cuda"):
     import torch
 
     ck = torch.load(path, map_location=device, weights_only=False)
+    set_grid(int(ck.get("grid", 96)))
     m = build_sdf_unet(int(ck.get("f0", 32))).to(device)
     m.load_state_dict(ck["state"])
     return m.eval()
@@ -414,7 +440,7 @@ class SdfCrownGenerator:
         if self._model is None:
             self._model = load_sdf_model(self.model_path, "cuda")
         rot = canonical_rotation(estimate_arch_frame(ctx.mesh, ctx.labels, ctx.jaw), ctx.jaw)
-        sign = np.array([-1.0, 1.0, 1.0]) if target.fdi // 10 == 2 else np.ones(3)
+        sign = np.array([-1.0, 1.0, 1.0]) if (target.fdi // 10) in (2, 3) else np.ones(3)
         A = rot.T @ np.diag(sign) @ R_DATA
         to_data = lambda x: np.asarray(x, float) @ A  # noqa: E731
         pp, _ = trimesh.sample.sample_surface(prep, N_PREP, seed=1)
@@ -503,9 +529,11 @@ def main() -> None:
     t.add_argument("--max-train", type=int, default=None)
     t.add_argument("--init", type=Path, default=None, help="可选：从已有权重热启动微调")
     t.add_argument("--w-tri", type=float, default=0.35, help="三轴 2D 剖面损失权重")
+    t.add_argument("--grid", type=int, default=96, help="3D SDF 网格分辨率（96 或 128）")
+    t.add_argument("--extra-cache", type=Path, default=None, help="可选：额外多牙位训练缓存目录（如 data/vox_cache_bite/train）")
     args = p.parse_args()
     if args.cmd == "train":
-        train(args.cache, args.val, args.out, args.epochs, args.batch, args.lr, args.f0, args.max_train, args.init, args.w_tri)
+        train(args.cache, args.val, args.out, args.epochs, args.batch, args.lr, args.f0, args.max_train, args.init, args.w_tri, args.grid, args.extra_cache)
 
 
 if __name__ == "__main__":
