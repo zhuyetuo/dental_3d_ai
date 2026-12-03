@@ -47,7 +47,39 @@ def count_vertices(obj: bytes) -> int:
     return sum(1 for line in obj.decode(errors="replace").splitlines() if line.startswith("v "))
 
 
+import gc
+
 _RES: dict = {}
+
+
+def _gpu_mb() -> float:
+    try:
+        import torch
+        if torch.cuda.is_available() and DEVICE != "cpu":
+            return round(torch.cuda.memory_allocated(int(DEVICE)) / (1024 * 1024), 1)
+    except Exception:
+        pass
+    return 0.0
+
+
+def unload_resident() -> dict:
+    with LOCK:
+        had = "model" in _RES
+        if had:
+            try:
+                _RES["model"].to("cpu")
+            except Exception:
+                pass
+            _RES.clear()
+        gc.collect()
+        try:
+            import torch
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+                torch.cuda.ipc_collect()
+        except Exception:
+            pass
+    return {"ok": True, "released": had, "loaded": "model" in _RES, "gpu_mb": _gpu_mb()}
 
 
 def _resident():
@@ -163,12 +195,14 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if urlparse(self.path).path == "/health":
-            self._send(200, {"ok": True, "ckpt": CKPT, "device": DEVICE})
+            self._send(200, {"ok": True, "ckpt": CKPT, "device": DEVICE, "loaded": "model" in _RES, "gpu_mb": _gpu_mb()})
         else:
             self._send(404, {"error": "not found"})
 
     def do_POST(self):
         u = urlparse(self.path)
+        if u.path == "/unload":
+            return self._send(200, unload_resident())
         if u.path != "/segment":
             return self._send(404, {"error": "not found"})
         jaw = (parse_qs(u.query).get("jaw") or [""])[0]
