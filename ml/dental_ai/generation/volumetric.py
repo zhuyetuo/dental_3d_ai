@@ -1042,15 +1042,33 @@ class _ContactField:
         self.true_idx = idx
         self.true_d = torch.as_tensor(np.minimum(d, 9.0), dtype=torch.float32, device=self.dev)
 
-    def true_gap(self, phi):
-        """牙冠表面到邻牙的最小三维距离（近似）：表面内侧 0.3 mm 内的体素 x 上 d_邻牙(x) + phi(x)。"""
+    def true_gap(self, phi, norm: bool | None = None):
+        """牙冠表面到邻牙的最小三维距离（近似）：表面内侧 0.3 mm 内的体素 x 上 d_邻牙(x) + phi(x)/|∇phi(x)|。
+        除以梯度长度：clip 出来的场 phi = s − near(b,z) 在斜着贴的面上 |∇phi| > 1，直接加会把表面到体素的距离量大、缝估小
+        （10534 对 17：估 0.014，实际 0.055）。REBUILD_CONTACT_TRUE_NORM=0 回到不除。"""
+        import torch
+
         if self.true_idx is None:
             return float("inf")
+        if norm is None:
+            norm = os.environ.get("REBUILD_CONTACT_TRUE_NORM", "1") == "1"
         v = phi[self.true_idx]
         m = (v < 0) & (v > -0.3)
         if not bool(m.any()):
             return float("inf")
-        return float((self.true_d[m] + v[m]).min())
+        vm = v[m]
+        if norm:
+            ii = [t[m] for t in self.true_idx]
+            g2 = torch.zeros_like(vm)
+            for a in range(3):
+                n = phi.shape[a]
+                lo = list(ii)
+                hi = list(ii)
+                lo[a] = (ii[a] - 1).clamp(0, n - 1)
+                hi[a] = (ii[a] + 1).clamp(0, n - 1)
+                g2 = g2 + ((phi[tuple(hi)] - phi[tuple(lo)]) / (2.0 * self.h)) ** 2
+            vm = vm / g2.sqrt().clamp(min=1.0)
+        return float((self.true_d[m] + vm).min())
 
     def gap(self, phi):
         """返回 (最小缝, 那条线的格号, 那条线上牙冠的 far)。"""
@@ -1318,60 +1336,106 @@ def rebuild_volume(
                 phi_final = torch.maximum(phi_final, z_cap - zs_g)
                 if sf > 0:
                     phi_final = _gaussian3d_gpu(phi_final, sf)
-                cgrid = {}
-                for nfdi, cf in cfields.items():
-                    # 保守限制下还留着缝（网格里 > 0.01 mm）：这颗邻牙逐级放宽到宽松限制（见 _ContactField.near_loose），贴上就停
-                    # 格子里贴上了但真实最近距离还 > true_tol（斜着贴的接触面）也接着放宽
-                    loose = 0.0
-                    true_tol = float(os.environ.get("REBUILD_CONTACT_TRUE_TOL", "0.02"))
-                    tg = []
-                    # 细一点的台阶：0.35 → 0.7 一步跳过去时 10534 对 17 从缝 0.04 直接压进 0.13
-                    for loose in ((0.0, 0.35, 0.45, 0.55, 0.7, 0.85, 1.0) if cf.near_loose is not None else (0.0,)):
-                        phi_c = cf.clip(phi_final, pen, loose=loose)
-                        g_c = cf.gap(phi_c)[0]
-                        t_c = cf.true_gap(phi_c)
-                        tg.append(round(t_c, 3))
-                        if not np.isfinite(g_c) or (g_c <= 0.01 and not (t_c > true_tol and np.isfinite(t_c))):
-                            break
-                    phi_final = phi_c
-                    del phi_c
-                    info.setdefault("contact_true", {})[str(nfdi)] = tg
-                    inside = (phi_final < 0) & cf.beyond & torch.isfinite(cf.near_v)
-                    mpen = float((cf.s - cf.near_v)[inside].max()) if bool(inside.any()) else float("nan")
-                    cgrid[str(nfdi)] = (round(cf.gap(phi_final)[0], 3), round(mpen, 3), loose)
-                info["contact_grid"] = cgrid
-                phi_final[:2, :, :] = 1.0
-                phi_final[-2:, :, :] = 1.0
-                phi_final[:, :2, :] = 1.0
-                phi_final[:, -2:, :] = 1.0
-                phi_final[:, :, :2] = 1.0
-                phi_final[:, :, -2:] = 1.0
-                tt = _tick(tp, "contact", tt)
+                # 网格回量（REBUILD_CONTACT_MESH=1）：体素里估的真实距离和提出网格（Surface Nets + Taubin）后实测的差零点零几毫米
+                # （10534 对 17：估 0.017、网格上 0.059）。提出网格后用评分卡同一把尺子量，还有缝就按差值把这颗邻牙的停止阈值往下压，
+                # 从同一个场重来一次；重来的结果更贴（且没压进超过 0.05）才用
+                mesh_fb = bool(cfields) and os.environ.get("REBUILD_CONTACT_MESH", "1") == "1"
+                mesh_tol = float(os.environ.get("REBUILD_CONTACT_MESH_TOL", "0.03"))
+                true_tol = float(os.environ.get("REBUILD_CONTACT_TRUE_TOL", "0.02"))
+                levels_full = (0.0, 0.35, 0.45, 0.55, 0.6, 0.65, 0.7, 0.775, 0.85, 0.925, 1.0)
+                phi_pre = phi_final
+                del phi_final
+                bias: dict = {}
+                fb_hist = []
+                fb_pick = None  # (score, cand, kind, eul, nf, info_part)
+                for attempt in range(3 if mesh_fb else 1):
+                    phi_final = phi_pre.clone() if mesh_fb else phi_pre
+                    cgrid, ctrue, ctrue_raw, stopped = {}, {}, {}, {}
+                    for nfdi, cf in cfields.items():
+                        # 保守限制下还留着缝（网格里 > 0.01 mm）：这颗邻牙逐级放宽到宽松限制（见 _ContactField.near_loose），贴上就停
+                        # 格子里贴上了但真实最近距离还 > 阈值（斜着贴的接触面）也接着放宽
+                        loose = 0.0
+                        tol_n = true_tol - bias.get(nfdi, 0.0)
+                        tg = []
+                        # 细台阶：0.35 → 0.7 一步跳过去时 10534 对 17 从缝 0.04 直接压进 0.13
+                        levels = levels_full if cf.near_loose is not None else (0.0,)
+                        for loose in levels:
+                            phi_c = cf.clip(phi_final, pen, loose=loose)
+                            g_c = cf.gap(phi_c)[0]
+                            t_c = cf.true_gap(phi_c)
+                            tg.append(round(t_c, 3))
+                            if not np.isfinite(g_c) or (g_c <= 0.01 and not (t_c > tol_n and np.isfinite(t_c))):
+                                break
+                        phi_final = phi_c
+                        stopped[nfdi] = (loose, t_c)
+                        ctrue_raw[str(nfdi)] = round(cf.true_gap(phi_c, norm=False), 3)
+                        del phi_c
+                        ctrue[str(nfdi)] = tg
+                        inside = (phi_final < 0) & cf.beyond & torch.isfinite(cf.near_v)
+                        mpen = float((cf.s - cf.near_v)[inside].max()) if bool(inside.any()) else float("nan")
+                        cgrid[str(nfdi)] = (round(cf.gap(phi_final)[0], 3), round(mpen, 3), loose)
+                    phi_final[:2, :, :] = 1.0
+                    phi_final[-2:, :, :] = 1.0
+                    phi_final[:, :2, :] = 1.0
+                    phi_final[:, -2:, :] = 1.0
+                    phi_final[:, :, :2] = 1.0
+                    phi_final[:, :, -2:] = 1.0
+                    tt = _tick(tp, "contact", tt)
 
-                phi_clean = _resolve_saddles_gpu(phi_final)
-                tt = _tick(tp, "saddle", tt)
-                cand = _surface_nets_rect(phi_clean, origin, h)
-                tt = _tick(tp, "sn", tt)
-                parts = cand.split(only_watertight=False) if len(cand.faces) else []
-                cand = max(parts, key=lambda p: len(p.faces)) if parts else trimesh.Trimesh()
-                tt = _tick(tp, "split", tt)
-                kind = "sn"
-                if not _is_strict_manifold_closed(cand):
-                    kind = "mt"
-                    cand = marching_tetrahedra_gpu(phi_final, origin, h)
+                    phi_clean = _resolve_saddles_gpu(phi_final)
+                    tt = _tick(tp, "saddle", tt)
+                    cand = _surface_nets_rect(phi_clean, origin, h)
+                    tt = _tick(tp, "sn", tt)
                     parts = cand.split(only_watertight=False) if len(cand.faces) else []
                     cand = max(parts, key=lambda p: len(p.faces)) if parts else trimesh.Trimesh()
-                tt = _tick(tp, "mt", tt)
-                del phi_final, phi_clean
-                if len(cand.faces) >= 20:
-                    if taubin_iters > 0:
-                        _taubin(cand, iters=taubin_iters)
-                    tt = _tick(tp, "taubin", tt)
-                    _local_laplacian_folds(cand, np.ones(len(cand.vertices), bool), rounds=10, ring=2, iters=4)
-                    tt = _tick(tp, "unfold", tt)
-                    nf = len(_fast_fold_edges(np.asarray(cand.vertices, float), np.asarray(cand.faces), cand.face_adjacency))
-                    eul = int(cand.euler_number)
-                    tt = _tick(tp, "check", tt)
+                    tt = _tick(tp, "split", tt)
+                    kind = "sn"
+                    if not _is_strict_manifold_closed(cand):
+                        kind = "mt"
+                        cand = marching_tetrahedra_gpu(phi_final, origin, h)
+                        parts = cand.split(only_watertight=False) if len(cand.faces) else []
+                        cand = max(parts, key=lambda p: len(p.faces)) if parts else trimesh.Trimesh()
+                    tt = _tick(tp, "mt", tt)
+                    del phi_final, phi_clean
+                    eul, nf = None, None
+                    if len(cand.faces) >= 20:
+                        if taubin_iters > 0:
+                            _taubin(cand, iters=taubin_iters)
+                        tt = _tick(tp, "taubin", tt)
+                        _local_laplacian_folds(cand, np.ones(len(cand.vertices), bool), rounds=10, ring=2, iters=4)
+                        tt = _tick(tp, "unfold", tt)
+                        nf = len(_fast_fold_edges(np.asarray(cand.vertices, float), np.asarray(cand.faces), cand.face_adjacency))
+                        eul = int(cand.euler_number)
+                        tt = _tick(tp, "check", tt)
+                    part = {"contact_grid": cgrid, "contact_true": ctrue, "contact_true_raw": ctrue_raw}
+                    if not (mesh_fb and eul == 2 and nf == 0):
+                        break
+                    # 用评分卡的量法量这一版网格上的邻接
+                    from ..crown_quality import proximal
+
+                    vw = trimesh.Trimesh(to_world(cand.vertices), np.asarray(cand.faces), process=False)
+                    pts = np.asarray(trimesh.sample.sample_surface(vw, 60000, seed=0)[0])
+                    gm = {k: float(proximal(pts, float(vw.area), neighbors[k], np.asarray(frame.up, float))["gap"]) for k in cfields}
+                    tt = _tick(tp, "mesh_gap", tt)
+                    fb_hist.append({str(k): round(v, 3) for k, v in gm.items()})
+                    # 越贴越好；压进按两倍算，压进超过 0.05 不要
+                    sc = max([(g if g > 0 else -2.0 * g) + (1.0 if g < -0.05 else 0.0) for g in gm.values()] or [0.0])
+                    if fb_pick is None or sc < fb_pick[0]:
+                        fb_pick = (sc, cand, kind, eul, nf, part)
+                    redo = False
+                    for k, g in gm.items():
+                        lv, t_c = stopped[k]
+                        if g > mesh_tol and np.isfinite(t_c) and lv < levels_full[-1] and cfields[k].near_loose is not None:
+                            bias[k] = bias.get(k, 0.0) + (g - t_c if attempt == 0 else g - true_tol)
+                            redo = True
+                    if not redo:
+                        break
+                del phi_pre
+                if fb_pick is not None:
+                    _, cand, kind, eul, nf, part = fb_pick
+                    info["contact_mesh"] = fb_hist
+                info.update(part)
+                if eul is not None:
                     tp["euler"], tp["folds"] = eul, nf
                     score = (0 if eul == 2 else 1, nf)
                     if best_cand is None or score < best_cand[0]:
@@ -1395,7 +1459,7 @@ def rebuild_volume(
     info["t_iso"] = round(time.time() - t0, 2)
     info["vol_faces"] = int(len(vol_mesh.faces))
     info["vol_folds"] = int(len(fold_edges(vol_mesh)))
-    if neighbors and log:  # 调试：等值面（切颈缘之前）上的邻接，和最终比较，看是哪一步推进去的
+    if neighbors and (log or os.environ.get("REBUILD_CONTACT_ISO") == "1"):  # 调试：等值面（切颈缘之前）上的邻接，和最终比较，看是哪一步推进去的
         try:
             from ..crown_quality import proximal
 
