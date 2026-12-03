@@ -207,44 +207,43 @@ class _SdfDS:
 
 
 def triplanar_slice_loss(pred: "torch.Tensor", gt: "torch.Tensor") -> "torch.Tensor":
-    """XYZ 三轴 2D 剖面可微损失：直接把 X/Y/Z 三个正交轴面的 2D 轮廓差异反传回 3D 体积。
+    """对称 XYZ 三轴 2D 剖面可微损失（无 2D Dice 膨胀偏置）：
 
-    1. 三轴逐层 2D Soft-Dice：每一层非空切片权重相等，彻底解决牙尖峰顶体积小被 3D 平均淹没的问题。
-    2. 三轴 2D 轮廓边缘梯度 L1：惩罚邻接面鼓包/凹陷与 2D 轮廓畸变。
+    1. 三轴逐层对称 2D 轮廓带 L1（每层非空切片权重均等，既防止牙尖被平均淹没，又保持内外完全对称、不外扩）。
+    2. 三轴 2D 轮廓边缘梯度 L1（直接惩罚 X/Y/Z 切面上的邻面鼓包、凹陷与边缘模糊）。
     """
     import torch
 
+    # 1) 三轴逐层对称近表面 L1（每层切片归一化后平均，小面积牙尖切片与中间层同权，且严格对称无偏置）
+    near = (gt.abs() < 0.8).float()
+    err = (pred - gt).abs() * near
+    slice_l1 = []
+    for reduce_dims in ((3, 4), (2, 4), (2, 3)):  # X切片(YZ), Y切片(XZ), Z切片(XY)
+        cnt = near.sum(dim=reduce_dims)
+        valid = (cnt > 2.0).float()
+        per_slice = err.sum(dim=reduce_dims) / cnt.clamp(min=1.0)
+        slice_l1.append((per_slice * valid).sum() / valid.sum().clamp(min=1.0))
+    l_tri_l1 = (slice_l1[0] + slice_l1[1] + slice_l1[2]) / 3.0
+
+    # 2) 三轴 2D 轮廓边缘梯度匹配（对应 X/Y/Z 切片上的零等值面边界）
     p_occ = torch.sigmoid(-8.0 * pred)
     g_occ = torch.sigmoid(-8.0 * gt)
-
-    # 1) XYZ 三个正交轴面的逐层 2D Soft-Dice（仅在真值非空切片上平均）
-    dice_losses = []
-    for reduce_dims in ((3, 4), (2, 4), (2, 3)):  # X切片(YZ), Y切片(XZ), Z切片(XY)
-        inter = (p_occ * g_occ).sum(dim=reduce_dims)
-        g_sum = g_occ.sum(dim=reduce_dims)
-        p_sum = p_occ.sum(dim=reduce_dims)
-        valid = (g_sum > 1.0).float()
-        dice = (2.0 * inter + 1e-4) / (p_sum + g_sum + 1e-4)
-        dice_losses.append(((1.0 - dice) * valid).sum() / valid.sum().clamp(min=1.0))
-    l_tri_dice = (dice_losses[0] + dice_losses[1] + dice_losses[2]) / 3.0
-
-    # 2) 三轴 2D 轮廓边缘梯度匹配（对应 X/Y/Z 切片上的轮廓边界）
     dp_x = p_occ[:, :, 1:, :, :] - p_occ[:, :, :-1, :, :]
     dg_x = g_occ[:, :, 1:, :, :] - g_occ[:, :, :-1, :, :]
     dp_y = p_occ[:, :, :, 1:, :] - p_occ[:, :, :, :-1, :]
     dg_y = g_occ[:, :, :, 1:, :] - g_occ[:, :, :, :-1, :]
     dp_z = p_occ[:, :, :, :, 1:] - p_occ[:, :, :, :, :-1]
     dg_z = g_occ[:, :, :, :, 1:] - g_occ[:, :, :, :, :-1]
-    band_x = ((gt[:, :, 1:, :, :].abs() < 1.2) | (gt[:, :, :-1, :, :].abs() < 1.2)).float()
-    band_y = ((gt[:, :, :, 1:, :].abs() < 1.2) | (gt[:, :, :, :-1, :].abs() < 1.2)).float()
-    band_z = ((gt[:, :, :, :, 1:].abs() < 1.2) | (gt[:, :, :, :, :-1].abs() < 1.2)).float()
+    band_x = ((gt[:, :, 1:, :, :].abs() < 1.0) | (gt[:, :, :-1, :, :].abs() < 1.0)).float()
+    band_y = ((gt[:, :, :, 1:, :].abs() < 1.0) | (gt[:, :, :, :-1, :].abs() < 1.0)).float()
+    band_z = ((gt[:, :, :, :, 1:].abs() < 1.0) | (gt[:, :, :, :, :-1].abs() < 1.0)).float()
     l_edge = (
         (band_x * (dp_x - dg_x).abs()).sum() / band_x.sum().clamp(min=1.0)
         + (band_y * (dp_y - dg_y).abs()).sum() / band_y.sum().clamp(min=1.0)
         + (band_z * (dp_z - dg_z).abs()).sum() / band_z.sum().clamp(min=1.0)
     ) / 3.0
 
-    return l_tri_dice + 1.5 * l_edge
+    return l_tri_l1 + 1.0 * l_edge
 
 
 def sdf_loss(pred: "torch.Tensor", gt: "torch.Tensor", w_tri: float = 0.35) -> "torch.Tensor":
@@ -258,7 +257,7 @@ def sdf_loss(pred: "torch.Tensor", gt: "torch.Tensor", w_tri: float = 0.35) -> "
     y_top = (occ_y * y_idx).amax(dim=3, keepdim=True).clamp(min=0.35)
     y_bot = (occ_y * y_idx + (1.0 - occ_y)).amin(dim=3, keepdim=True)
     y_rel = (y_idx - y_bot) / (y_top - y_bot).clamp(min=0.1)
-    cusp_boost = 1.0 + 1.5 * (y_rel > 0.7).float() * near
+    cusp_boost = 1.0 + 0.6 * (y_rel > 0.7).float() * near
 
     w = (1.0 + 4.0 * near) * cusp_boost
     l_l1 = (w * (pred - gt).abs()).mean()
