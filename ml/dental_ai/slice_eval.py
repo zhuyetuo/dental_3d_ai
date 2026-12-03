@@ -110,12 +110,145 @@ def _contour_metrics_2d(pred_segs: np.ndarray, gt_segs: np.ndarray, axis: str) -
     }
 
 
+
+
+def _has_cuda() -> bool:
+    try:
+        import torch
+
+        return bool(torch.cuda.is_available())
+    except Exception:
+        return False
+
+
+def _slice_points_2d_gpu(tris: "torch.Tensor", ax_idx: int, u_idx: int, v_idx: int, coord: float) -> "torch.Tensor":
+    """GPU 向量化正交平面求交：返回 (P, 2) 的 2D 轮廓采样点（线段两端点+中点）。"""
+    import torch
+
+    d = tris[:, :, ax_idx] - coord
+    d = torch.where(d == 0.0, torch.full_like(d, 1e-7), d)
+    pos = d > 0.0
+    npos = pos.sum(dim=1)
+    hit = (npos == 1) | (npos == 2)
+    if not hit.any():
+        return tris.new_zeros((0, 2))
+    t = tris[hit]
+    dh = d[hit]
+    ph = pos[hit]
+    lone_mask = torch.where((npos[hit] == 1)[:, None], ph, ~ph)
+    i0 = lone_mask.to(torch.int64).argmax(dim=1)
+    i1 = (i0 + 1) % 3
+    i2 = (i0 + 2) % 3
+    rows = torch.arange(t.shape[0], device=t.device)
+    va, vb, vc = t[rows, i0], t[rows, i1], t[rows, i2]
+    da, db, dc = dh[rows, i0], dh[rows, i1], dh[rows, i2]
+    tab = (da / (da - db)).unsqueeze(1)
+    tac = (da / (da - dc)).unsqueeze(1)
+    p1 = (va + tab * (vb - va))[:, [u_idx, v_idx]]
+    p2 = (va + tac * (vc - va))[:, [u_idx, v_idx]]
+    mid = 0.5 * (p1 + p2)
+    return torch.cat([p1, mid, p2], dim=0)
+
+
+def _evaluate_triplanar_cuda(
+    pred: trimesh.Trimesh,
+    gt: trimesh.Trimesh,
+    step_mm: float = 0.1,
+) -> dict[str, Any]:
+    """CUDA 加速版 XYZ 三轴 2D 剖面扫描评测（0.1 mm ~300 层约百毫秒，0.01 mm ~3000 层约 1-2 秒）。"""
+    import torch
+
+    device = torch.device("cuda")
+    bmin = np.minimum(pred.bounds[0], gt.bounds[0])
+    bmax = np.maximum(pred.bounds[1], gt.bounds[1])
+    center = 0.5 * (bmin + bmax)
+
+    pred_z = pred.vertices[:, 2]
+    gt_z = gt.vertices[:, 2]
+    cusp_max_diff = float(pred_z.max() - gt_z.max())
+    cusp_p95_diff = float(np.percentile(pred_z, 95) - np.percentile(gt_z, 95))
+
+    p_tris = torch.from_numpy(np.asarray(pred.vertices[pred.faces], dtype=np.float32)).to(device)
+    g_tris = torch.from_numpy(np.asarray(gt.vertices[gt.faces], dtype=np.float32)).to(device)
+
+    axes_summary: dict[str, Any] = {}
+    with torch.no_grad():
+        for axis in ("x", "y", "z"):
+            ax_idx, (u_idx, v_idx), _ = AXIS_INFO[axis]
+            lo = float(bmin[ax_idx]) + step_mm * 0.5
+            hi = float(bmax[ax_idx]) - step_mm * 0.5
+            coords = [float(center[ax_idx])] if hi <= lo else np.arange(lo, hi, step_mm).tolist()
+
+            # 预存每三角形在当前轴上的 [min, max] 区间，快速筛掉不相交的三角形
+            p_lo = p_tris[:, :, ax_idx].amin(dim=1)
+            p_hi = p_tris[:, :, ax_idx].amax(dim=1)
+            g_lo = g_tris[:, :, ax_idx].amin(dim=1)
+            g_hi = g_tris[:, :, ax_idx].amax(dim=1)
+
+            means, p95s, maxs = [], [], []
+            worst_mean = -1.0
+            worst_coord = float(center[ax_idx])
+
+            for c in coords:
+                pm = (p_lo <= c) & (p_hi >= c)
+                gm = (g_lo <= c) & (g_hi >= c)
+                if not (pm.any() and gm.any()):
+                    continue
+                p_pts = _slice_points_2d_gpu(p_tris[pm], ax_idx, u_idx, v_idx, c)
+                g_pts = _slice_points_2d_gpu(g_tris[gm], ax_idx, u_idx, v_idx, c)
+                if p_pts.shape[0] == 0 or g_pts.shape[0] == 0:
+                    continue
+                # 超密切片上限下采样，防止 cdist 显存峰值过大
+                if p_pts.shape[0] > 4096:
+                    p_pts = p_pts[:: (p_pts.shape[0] // 4096 + 1)]
+                if g_pts.shape[0] > 4096:
+                    g_pts = g_pts[:: (g_pts.shape[0] // 4096 + 1)]
+                dist = torch.cdist(p_pts, g_pts)
+                d_pg = dist.amin(dim=1)
+                d_gp = dist.amin(dim=0)
+                d_all = torch.cat([d_pg, d_gp], dim=0)
+                m_val = float(d_all.mean().item())
+                p95_val = float(torch.quantile(d_all, 0.95).item())
+                mx_val = float(d_all.max().item())
+                means.append(m_val)
+                p95s.append(p95_val)
+                maxs.append(mx_val)
+                if m_val > worst_mean:
+                    worst_mean = m_val
+                    worst_coord = c
+
+            axes_summary[axis] = {
+                "n_slices": len(means),
+                "min_mm": round(float(bmin[ax_idx]), 3),
+                "max_mm": round(float(bmax[ax_idx]), 3),
+                "center_mm": round(float(center[ax_idx]), 3),
+                "mean_mm": round(float(np.mean(means)), 4) if means else None,
+                "p95_mm": round(float(np.mean(p95s)), 4) if p95s else None,
+                "max_mm_err": round(float(np.max(maxs)), 4) if maxs else None,
+                "worst_coord_mm": round(float(worst_coord), 3),
+                "worst_mean_mm": round(float(worst_mean), 4) if worst_mean >= 0 else None,
+            }
+
+    return {
+        "step_mm": step_mm,
+        "device": "cuda",
+        "bounds_min": [round(float(v), 3) for v in bmin],
+        "bounds_max": [round(float(v), 3) for v in bmax],
+        "cusp_max_diff_mm": round(cusp_max_diff, 4),
+        "cusp_p95_diff_mm": round(cusp_p95_diff, 4),
+        "axes": axes_summary,
+    }
+
+
 def evaluate_triplanar(
     pred: trimesh.Trimesh,
     gt: trimesh.Trimesh,
     step_mm: float = 0.2,
+    use_cuda: bool = True,
 ) -> dict[str, Any]:
-    """沿 XYZ 三轴扫描切片，返回三轴汇总指标、牙尖高度差、最差切片位置和包围盒。"""
+    """沿 XYZ 三轴扫描切片，优先使用 CUDA 加速，无 GPU 时自动回退 CPU。"""
+    if use_cuda and _has_cuda():
+        return _evaluate_triplanar_cuda(pred, gt, step_mm=step_mm)
     bmin = np.minimum(pred.bounds[0], gt.bounds[0])
     bmax = np.maximum(pred.bounds[1], gt.bounds[1])
     center = 0.5 * (bmin + bmax)
@@ -164,6 +297,7 @@ def evaluate_triplanar(
 
     return {
         "step_mm": step_mm,
+        "device": "cpu",
         "bounds_min": [round(float(v), 3) for v in bmin],
         "bounds_max": [round(float(v), 3) for v in bmax],
         "cusp_max_diff_mm": round(cusp_max_diff, 4),
