@@ -110,11 +110,14 @@ def _poisson_sign(pts: "torch.Tensor", nrm: "torch.Tensor", device) -> "torch.Te
     # Iso-level at input surface points
     flat0 = (i0[:, 0] * G + i0[:, 1]) * G + i0[:, 2]
     iso = chi.reshape(-1)[flat0].median()
-    # Orient so interior (centroid of points) is negative
-    c_ijk = ((pts.mean(dim=0) + HALF) / VOX).long().clamp(0, G - 1)
-    inside_val = chi[c_ijk[0], c_ijk[1], c_ijk[2]] - iso
-    phi_sign = torch.where((chi - iso) * (1.0 if inside_val < 0 else -1.0) < 0, -1.0, 1.0)
-    return phi_sign
+    # 定向：网格最外两层远离牙冠，多数体素应在外面（+1）。
+    # 不能用点云中心判断：开口的浅牙面（后牙口扫）中心常落在壳外，整颗会内外标反。
+    d = chi - iso
+    inner = d[2:-2, 2:-2, 2:-2]
+    n_shell = d.numel() - inner.numel()
+    out_high = (d > 0).sum() - (inner > 0).sum()
+    flip = 1.0 if 2 * int(out_high) >= n_shell else -1.0
+    return torch.where(d * flip < 0, -1.0, 1.0)
 
 
 def make_sdf_inputs(prep_pts: "torch.Tensor", ctx_pts: "torch.Tensor", ctx_type: "torch.Tensor", device) -> "torch.Tensor":
@@ -257,7 +260,7 @@ def sdf_loss(pred: "torch.Tensor", gt: "torch.Tensor", w_tri: float = 0.35) -> "
     import torch.nn.functional as F
 
     near = (gt.abs() < 0.8).float()
-    # 牙尖高 Y 区域加权（vox_cache 坐标系中 Y 轴 dim=3 为咬合朝上）：顶部 30% 高度带近表面权重 2.5x，防止牙尖被抹矮
+    # 牙尖高 Y 区域加权（vox_cache 坐标系中 Y 轴 dim=3 为咬合朝上）：顶部 30% 高度带近表面权重 1.6x，防止牙尖被抹矮
     y_idx = torch.linspace(0.0, 1.0, gt.shape[3], device=gt.device, dtype=gt.dtype).view(1, 1, 1, -1, 1)
     occ_y = ((gt < 0).float().amax(dim=(2, 4), keepdim=True))
     y_top = (occ_y * y_idx).amax(dim=3, keepdim=True).clamp(min=0.35)
@@ -305,6 +308,7 @@ def train(
     grid: int = 96,
     extra_cache: Path | None = None,
     multi_tooth: bool = False,
+    exclude: Path | None = None,
 ):
     import torch
     from torch.utils.data import DataLoader
@@ -318,6 +322,11 @@ def train(
         extra_files = sorted(extra_cache.glob("*.npz"))
         tr_files = tr_files + extra_files
         multi_tooth = True
+    if exclude is not None:  # 每行一个样本名（F2005_45）或病人号（F2005）
+        ex = set(exclude.read_text(encoding="utf-8").split())
+        n0 = len(tr_files)
+        tr_files = [f for f in tr_files if f.stem not in ex and f.stem.split("_")[0] not in ex]
+        print(json.dumps({"excluded": n0 - len(tr_files)}), flush=True)
     va_files = sorted(val_dir.glob("*.npz"))[:200]
     print(json.dumps({"train": len(tr_files), "val": len(va_files), "grid": GRID, "vox_mm": round(VOX, 4), "f0": f0}), flush=True)
 
@@ -534,9 +543,10 @@ def main() -> None:
     t.add_argument("--w-tri", type=float, default=0.35, help="三轴 2D 剖面损失权重")
     t.add_argument("--grid", type=int, default=96, help="3D SDF 网格分辨率（96 或 128）")
     t.add_argument("--extra-cache", type=Path, default=None, help="可选：额外多牙位训练缓存目录（如 data/vox_cache_bite/train）")
+    t.add_argument("--exclude", type=Path, default=None, help="可选：不参与训练的样本名/病人号清单（演示、评测病人，残缺样本）")
     args = p.parse_args()
     if args.cmd == "train":
-        train(args.cache, args.val, args.out, args.epochs, args.batch, args.lr, args.f0, args.max_train, args.init, args.w_tri, args.grid, args.extra_cache)
+        train(args.cache, args.val, args.out, args.epochs, args.batch, args.lr, args.f0, args.max_train, args.init, args.w_tri, args.grid, args.extra_cache, exclude=args.exclude)
 
 
 if __name__ == "__main__":
