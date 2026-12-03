@@ -914,6 +914,14 @@ export function App() {
         <TriSliceModal
           caseId={current.id}
           fdis={report.generated.map((g) => g.fdi)}
+          generatedFiles={Object.fromEntries(report.generated.map((g) => [g.fdi, { file: g.file, prepFile: g.prep_file }]))}
+          originalFiles={Object.fromEntries(
+            Object.entries(current.files)
+              .filter(([k]) => k.startsWith("original_"))
+              .map(([k, v]) => [Number(k.replace("original_", "")), v]),
+          )}
+          antagonistFile={current.files.antagonist}
+          version={version}
           onClose={() => setShowTriSlice(false)}
         />
       )}

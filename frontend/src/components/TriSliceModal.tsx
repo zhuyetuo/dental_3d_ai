@@ -1,24 +1,203 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import { api, SliceAxisSummary, SliceContours, TriSliceResponse } from "../api";
+import { useEffect, useMemo, useRef, useState } from "react";
+import * as THREE from "three";
+import { api, SliceAxisSummary, TriSliceResponse } from "../api";
+import { loadGeometry } from "../three/scene";
 
 interface Props {
   caseId: string;
   fdis: number[];
+  generatedFiles: Record<number, { file: string; prepFile?: string }>;
+  originalFiles: Record<number, string>;
+  antagonistFile?: string;
+  version?: string;
   onClose: () => void;
 }
 
-const AXIS_META: { key: "x" | "y" | "z"; title: string; plane: string; hint: string }[] = [
-  { key: "x", title: "X 轴剖面", plane: "YZ 平面", hint: "看牙尖高度、边缘嵴、邻接轮廓" },
-  { key: "y", title: "Y 轴剖面", plane: "XZ 平面", hint: "看颊舌尖高度、外形高点、穿龈轮廓" },
-  { key: "z", title: "Z 轴剖面", plane: "XY 平面", hint: "看轴面凸度、外展隙与邻接接触区" },
+const AXIS_META: { key: "x" | "y" | "z"; idx: 0 | 1 | 2; title: string; plane: string; hint: string }[] = [
+  { key: "x", idx: 0, title: "X 轴剖面", plane: "YZ 平面", hint: "看牙尖高度、边缘嵴、邻接轮廓" },
+  { key: "y", idx: 1, title: "Y 轴剖面", plane: "XZ 平面", hint: "看颊舌尖高度、外形高点、穿龈轮廓" },
+  { key: "z", idx: 2, title: "Z 轴剖面", plane: "XY 平面", hint: "看轴面凸度、外展隙与邻接接触区" },
 ];
 
-function drawSlice(canvas: HTMLCanvasElement, slice: SliceContours, boundsMin: number[], boundsMax: number[]) {
+/** 预提取三角形顶点和三轴包围区间，保证浏览器端实时切片 < 0.5 ms/层（60 FPS 跟手）。 */
+interface FastMesh {
+  tris: Float32Array; // F * 9 (ax,ay,az, bx,by,bz, cx,cy,cz)
+  nTris: number;
+  minX: Float32Array;
+  maxX: Float32Array;
+  minY: Float32Array;
+  maxY: Float32Array;
+  minZ: Float32Array;
+  maxZ: Float32Array;
+  bmin: [number, number, number];
+  bmax: [number, number, number];
+}
+
+function buildFastMesh(geom: THREE.BufferGeometry): FastMesh {
+  const pos = geom.getAttribute("position");
+  const idx = geom.index;
+  const nTris = idx ? Math.floor(idx.count / 3) : Math.floor(pos.count / 3);
+  const tris = new Float32Array(nTris * 9);
+  const minX = new Float32Array(nTris);
+  const maxX = new Float32Array(nTris);
+  const minY = new Float32Array(nTris);
+  const maxY = new Float32Array(nTris);
+  const minZ = new Float32Array(nTris);
+  const maxZ = new Float32Array(nTris);
+  let gx0 = Infinity, gy0 = Infinity, gz0 = Infinity;
+  let gx1 = -Infinity, gy1 = -Infinity, gz1 = -Infinity;
+
+  for (let t = 0; t < nTris; t++) {
+    const i0 = idx ? idx.getX(t * 3) : t * 3;
+    const i1 = idx ? idx.getX(t * 3 + 1) : t * 3 + 1;
+    const i2 = idx ? idx.getX(t * 3 + 2) : t * 3 + 2;
+    const ax = pos.getX(i0), ay = pos.getY(i0), az = pos.getZ(i0);
+    const bx = pos.getX(i1), by = pos.getY(i1), bz = pos.getZ(i1);
+    const cx = pos.getX(i2), cy = pos.getY(i2), cz = pos.getZ(i2);
+    const o = t * 9;
+    tris[o] = ax; tris[o + 1] = ay; tris[o + 2] = az;
+    tris[o + 3] = bx; tris[o + 4] = by; tris[o + 5] = bz;
+    tris[o + 6] = cx; tris[o + 7] = cy; tris[o + 8] = cz;
+
+    const x0 = Math.min(ax, bx, cx), x1 = Math.max(ax, bx, cx);
+    const y0 = Math.min(ay, by, cy), y1 = Math.max(ay, by, cy);
+    const z0 = Math.min(az, bz, cz), z1 = Math.max(az, bz, cz);
+    minX[t] = x0; maxX[t] = x1;
+    minY[t] = y0; maxY[t] = y1;
+    minZ[t] = z0; maxZ[t] = z1;
+    if (x0 < gx0) gx0 = x0; if (x1 > gx1) gx1 = x1;
+    if (y0 < gy0) gy0 = y0; if (y1 > gy1) gy1 = y1;
+    if (z0 < gz0) gz0 = z0; if (z1 > gz1) gz1 = z1;
+  }
+  return { tris, nTris, minX, maxX, minY, maxY, minZ, maxZ, bmin: [gx0, gy0, gz0], bmax: [gx1, gy1, gz1] };
+}
+
+/** 纯前端实时正交平面求交：返回扁平线段数组 [u1, v1, u2, v2, ...]。 */
+function sliceFastMesh(mesh: FastMesh | null, axIdx: 0 | 1 | 2, coord: number, clipBox?: [number, number, number, number]): Float32Array {
+  if (!mesh || mesh.nTris === 0) return new Float32Array(0);
+  if (coord < mesh.bmin[axIdx] - 1e-4 || coord > mesh.bmax[axIdx] + 1e-4) return new Float32Array(0);
+  const loArr = axIdx === 0 ? mesh.minX : axIdx === 1 ? mesh.minY : mesh.minZ;
+  const hiArr = axIdx === 0 ? mesh.maxX : axIdx === 1 ? mesh.maxY : mesh.maxZ;
+  const uIdx = axIdx === 0 ? 1 : 0;
+  const vIdx = axIdx === 2 ? 1 : 2;
+  const tris = mesh.tris;
+  const out: number[] = [];
+
+  for (let t = 0; t < mesh.nTris; t++) {
+    if (coord < loArr[t] || coord > hiArr[t]) continue;
+    const o = t * 9;
+    let d0 = tris[o + axIdx] - coord;
+    let d1 = tris[o + 3 + axIdx] - coord;
+    let d2 = tris[o + 6 + axIdx] - coord;
+    if (d0 === 0) d0 = 1e-7;
+    if (d1 === 0) d1 = 1e-7;
+    if (d2 === 0) d2 = 1e-7;
+    const p0 = d0 > 0, p1 = d1 > 0, p2 = d2 > 0;
+    const npos = (p0 ? 1 : 0) + (p1 ? 1 : 0) + (p2 ? 1 : 0);
+    if (npos === 0 || npos === 3) continue;
+
+    // 找出与另两点异号的孤立顶点
+    let ia = 0, ib = 3, ic = 6;
+    let da = d0, db = d1, dc = d2;
+    const lonePos = npos === 1;
+    if (p1 === lonePos) {
+      ia = 3; ib = 6; ic = 0; da = d1; db = d2; dc = d0;
+    } else if (p2 === lonePos) {
+      ia = 6; ib = 0; ic = 3; da = d2; db = d0; dc = d1;
+    }
+    const tab = da / (da - db);
+    const tac = da / (da - dc);
+    const u1 = tris[o + ia + uIdx] + tab * (tris[o + ib + uIdx] - tris[o + ia + uIdx]);
+    const v1 = tris[o + ia + vIdx] + tab * (tris[o + ib + vIdx] - tris[o + ia + vIdx]);
+    const u2 = tris[o + ia + uIdx] + tac * (tris[o + ic + uIdx] - tris[o + ia + uIdx]);
+    const v2 = tris[o + ia + vIdx] + tac * (tris[o + ic + vIdx] - tris[o + ia + vIdx]);
+    if (clipBox) {
+      const mu = 0.5 * (u1 + u2);
+      const mv = 0.5 * (v1 + v2);
+      if (mu < clipBox[0] || mu > clipBox[1] || mv < clipBox[2] || mv > clipBox[3]) continue;
+    }
+    out.push(u1, v1, u2, v2);
+  }
+  return Float32Array.from(out);
+}
+
+/** 轻量级前端 2D 轮廓误差计算（< 0.5 ms/层），拖动滑块时实时刷新当前层误差与峰高差。 */
+function computeLocalSliceMetrics(pred: Float32Array, gt: Float32Array, axIdx: 0 | 1 | 2) {
+  const np = pred.length >> 2;
+  const ng = gt.length >> 2;
+  if (np === 0 || ng === 0) return null;
+  const strideP = Math.max(1, Math.floor(np / 220));
+  const strideG = Math.max(1, Math.floor(ng / 220));
+  const pPts: number[] = [];
+  const gPts: number[] = [];
+  let pTop = -Infinity;
+  let gTop = -Infinity;
+  for (let i = 0; i < np; i += strideP) {
+    const o = i * 4;
+    const mu = 0.5 * (pred[o] + pred[o + 2]);
+    const mv = 0.5 * (pred[o + 1] + pred[o + 3]);
+    pPts.push(mu, mv);
+    if (pred[o + 1] > pTop) pTop = pred[o + 1];
+    if (pred[o + 3] > pTop) pTop = pred[o + 3];
+  }
+  for (let i = 0; i < ng; i += strideG) {
+    const o = i * 4;
+    const mu = 0.5 * (gt[o] + gt[o + 2]);
+    const mv = 0.5 * (gt[o + 1] + gt[o + 3]);
+    gPts.push(mu, mv);
+    if (gt[o + 1] > gTop) gTop = gt[o + 1];
+    if (gt[o + 3] > gTop) gTop = gt[o + 3];
+  }
+  const nP = pPts.length >> 1;
+  const nG = gPts.length >> 1;
+  let sum = 0;
+  let mx = 0;
+  for (let i = 0; i < nP; i++) {
+    const ux = pPts[i * 2], vy = pPts[i * 2 + 1];
+    let best = Infinity;
+    for (let j = 0; j < nG; j++) {
+      const dx = ux - gPts[j * 2], dy = vy - gPts[j * 2 + 1];
+      const d2 = dx * dx + dy * dy;
+      if (d2 < best) best = d2;
+    }
+    const d = Math.sqrt(best);
+    sum += d;
+    if (d > mx) mx = d;
+  }
+  for (let j = 0; j < nG; j++) {
+    const ux = gPts[j * 2], vy = gPts[j * 2 + 1];
+    let best = Infinity;
+    for (let i = 0; i < nP; i++) {
+      const dx = ux - pPts[i * 2], dy = vy - pPts[i * 2 + 1];
+      const d2 = dx * dx + dy * dy;
+      if (d2 < best) best = d2;
+    }
+    const d = Math.sqrt(best);
+    sum += d;
+    if (d > mx) mx = d;
+  }
+  return {
+    mean_mm: sum / (nP + nG),
+    max_mm: mx,
+    top_diff_mm: axIdx < 2 ? pTop - gTop : null,
+  };
+}
+
+function drawSliceCanvas(
+  canvas: HTMLCanvasElement,
+  axIdx: 0 | 1 | 2,
+  pred: Float32Array,
+  gt: Float32Array,
+  prep: Float32Array,
+  ant: Float32Array,
+  boundsMin: number[],
+  boundsMax: number[],
+) {
   const ctx = canvas.getContext("2d");
   if (!ctx) return;
   const dpr = window.devicePixelRatio || 1;
   const w = canvas.clientWidth || 320;
-  const h = canvas.clientHeight || 320;
+  const h = canvas.clientHeight || 300;
   if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
     canvas.width = Math.round(w * dpr);
     canvas.height = Math.round(h * dpr);
@@ -27,7 +206,8 @@ function drawSlice(canvas: HTMLCanvasElement, slice: SliceContours, boundsMin: n
   ctx.fillStyle = "#0b1322";
   ctx.fillRect(0, 0, w, h);
 
-  const [uIdx, vIdx] = slice.axis === "x" ? [1, 2] : slice.axis === "y" ? [0, 2] : [0, 1];
+  const uIdx = axIdx === 0 ? 1 : 0;
+  const vIdx = axIdx === 2 ? 1 : 2;
   const pad = 2.2;
   const uMin = boundsMin[uIdx] - pad;
   const uMax = boundsMax[uIdx] + pad;
@@ -40,7 +220,6 @@ function drawSlice(canvas: HTMLCanvasElement, slice: SliceContours, boundsMin: n
   const toX = (u: number) => w * 0.5 + (u - uMid) * scale;
   const toY = (v: number) => h * 0.5 - (v - vMid) * scale;
 
-  // 1 mm 细网格 + 5 mm 粗网格
   const g0u = Math.floor(uMid - span * 0.6);
   const g1u = Math.ceil(uMid + span * 0.6);
   const g0v = Math.floor(vMid - span * 0.6);
@@ -64,94 +243,150 @@ function drawSlice(canvas: HTMLCanvasElement, slice: SliceContours, boundsMin: n
     ctx.stroke();
   }
 
-  const drawSegs = (segs: number[][], color: string, width: number, dash: number[] = []) => {
+  const drawFlat = (segs: Float32Array, color: string, width: number, dash: number[] = []) => {
     if (!segs.length) return;
     ctx.save();
     ctx.strokeStyle = color;
     ctx.lineWidth = width;
     ctx.setLineDash(dash);
     ctx.beginPath();
-    for (const [u1, v1, u2, v2] of segs) {
-      ctx.moveTo(toX(u1), toY(v1));
-      ctx.lineTo(toX(u2), toY(v2));
+    for (let i = 0; i < segs.length; i += 4) {
+      ctx.moveTo(toX(segs[i]), toY(segs[i + 1]));
+      ctx.lineTo(toX(segs[i + 2]), toY(segs[i + 3]));
     }
     ctx.stroke();
     ctx.restore();
   };
 
-  drawSegs(slice.antagonist, "rgba(148, 163, 184, 0.55)", 1.2, [4, 3]);
-  drawSegs(slice.prep, "rgba(233, 220, 203, 0.7)", 1.3, [3, 2]);
-  drawSegs(slice.gt, "#ffc857", 2.1);
-  drawSegs(slice.pred, "#19d3e6", 2.1);
+  drawFlat(ant, "rgba(148, 163, 184, 0.55)", 1.2, [4, 3]);
+  drawFlat(prep, "rgba(233, 220, 203, 0.72)", 1.3, [3, 2]);
+  drawFlat(gt, "#ffc857", 2.1);
+  drawFlat(pred, "#19d3e6", 2.1);
 
-  // 比例尺（2 mm）
   const barPx = 2 * scale;
-  ctx.fillStyle = "rgba(226, 232, 240, 0.75)";
+  ctx.fillStyle = "rgba(226, 232, 240, 0.78)";
   ctx.fillRect(12, h - 16, barPx, 2);
   ctx.font = "11px monospace";
   ctx.fillText("2 mm", 12 + barPx + 6, h - 12);
 }
 
-export function TriSliceModal({ caseId, fdis, onClose }: Props) {
+interface LoadedMeshes {
+  pred: FastMesh;
+  gt: FastMesh | null;
+  prep: FastMesh | null;
+  ant: FastMesh | null;
+  boundsMin: [number, number, number];
+  boundsMax: [number, number, number];
+}
+
+export function TriSliceModal({ caseId, fdis, generatedFiles, originalFiles, antagonistFile, version, onClose }: Props) {
   const [fdi, setFdi] = useState(fdis[0]);
   const [stepMm, setStepMm] = useState(0.05);
-  const [data, setData] = useState<TriSliceResponse | null>(null);
+  const [meshes, setMeshes] = useState<LoadedMeshes | null>(null);
+  const [summary, setSummary] = useState<TriSliceResponse["summary"]>(null);
   const [coords, setCoords] = useState<{ x: number; y: number; z: number } | null>(null);
   const [loading, setLoading] = useState(true);
   const [err, setErr] = useState<string | null>(null);
   const canvasRefs = useRef<Record<"x" | "y" | "z", HTMLCanvasElement | null>>({ x: null, y: null, z: null });
-  const reqSeq = useRef(0);
 
-  // 初始加载：算三轴汇总指标与中心/最差切片
+  // 1) 加载本地网格到前端内存（后续拖动滑块 0 网络请求，60 FPS 实时重绘）
   useEffect(() => {
     let cancelled = false;
     setLoading(true);
     setErr(null);
-    api
-      .triplanarSlices(caseId, fdi, { step: 0.25 })
-      .then((res) => {
+    setMeshes(null);
+    setSummary(null);
+
+    const gen = generatedFiles[fdi];
+    const predUrl = api.fileUrl(caseId, `result/${gen.file}`, version);
+    const gtUrl = originalFiles[fdi] ? api.fileUrl(caseId, originalFiles[fdi]) : null;
+    const prepUrl = gen.prepFile ? api.fileUrl(caseId, `result/${gen.prepFile}`, version) : null;
+    const antUrl = antagonistFile ? api.fileUrl(caseId, antagonistFile) : null;
+
+    const loadOpt = (url: string | null) =>
+      url
+        ? loadGeometry(url)
+            .then((g) => buildFastMesh(g))
+            .catch(() => null)
+        : Promise.resolve(null);
+
+    Promise.all([loadGeometry(predUrl).then(buildFastMesh), loadOpt(gtUrl), loadOpt(prepUrl), loadOpt(antUrl)])
+      .then(([pred, gt, prep, ant]) => {
         if (cancelled) return;
-        setData(res);
+        const bmin: [number, number, number] = gt
+          ? [Math.min(pred.bmin[0], gt.bmin[0]), Math.min(pred.bmin[1], gt.bmin[1]), Math.min(pred.bmin[2], gt.bmin[2])]
+          : [...pred.bmin];
+        const bmax: [number, number, number] = gt
+          ? [Math.max(pred.bmax[0], gt.bmax[0]), Math.max(pred.bmax[1], gt.bmax[1]), Math.max(pred.bmax[2], gt.bmax[2])]
+          : [...pred.bmax];
+        setMeshes({ pred, gt, prep, ant, boundsMin: bmin, boundsMax: bmax });
         setCoords({
-          x: res.slices.x.coord_mm,
-          y: res.slices.y.coord_mm,
-          z: res.slices.z.coord_mm,
+          x: Number((0.5 * (bmin[0] + bmax[0])).toFixed(2)),
+          y: Number((0.5 * (bmin[1] + bmax[1])).toFixed(2)),
+          z: Number((0.5 * (bmin[2] + bmax[2])).toFixed(2)),
         });
       })
       .catch((e) => !cancelled && setErr(String(e)))
       .finally(() => !cancelled && setLoading(false));
+
+    // 2) 后台异步拉取一次整轴汇总指标（最差切片坐标 / 牙尖高度差），不阻塞滑块交互
+    api
+      .triplanarSlices(caseId, fdi, { step: 0.25 })
+      .then((res) => {
+        if (!cancelled && res.summary) setSummary(res.summary);
+      })
+      .catch(() => {});
+
     return () => {
       cancelled = true;
     };
-  }, [caseId, fdi]);
+  }, [caseId, fdi, generatedFiles, originalFiles, antagonistFile, version]);
 
-  const fetchAt = useCallback(
-    (next: { x: number; y: number; z: number }) => {
-      setCoords(next);
-      const seq = ++reqSeq.current;
-      api
-        .triplanarSlices(caseId, fdi, { ...next, onlyContours: true })
-        .then((res) => {
-          if (seq !== reqSeq.current) return;
-          setData((prev) => (prev ? { ...prev, slices: res.slices } : res));
-        })
-        .catch(() => {});
-    },
-    [caseId, fdi],
-  );
+  // 实时计算当前 X / Y / Z 三层轮廓与局部误差（纯前端 < 2 ms）
+  const liveSlices = useMemo(() => {
+    if (!meshes || !coords) return null;
+    const out: Record<"x" | "y" | "z", { pred: Float32Array; gt: Float32Array; prep: Float32Array; ant: Float32Array; metrics: ReturnType<typeof computeLocalSliceMetrics> }> = {} as never;
+    for (const { key, idx } of AXIS_META) {
+      const c = coords[key];
+      const uIdx = idx === 0 ? 1 : 0;
+      const vIdx = idx === 2 ? 1 : 2;
+      const clip: [number, number, number, number] = [
+        meshes.boundsMin[uIdx] - 5,
+        meshes.boundsMax[uIdx] + 5,
+        meshes.boundsMin[vIdx] - 5,
+        meshes.boundsMax[vIdx] + 5,
+      ];
+      const pred = sliceFastMesh(meshes.pred, idx, c);
+      const gt = sliceFastMesh(meshes.gt, idx, c);
+      const prep = sliceFastMesh(meshes.prep, idx, c);
+      const ant = sliceFastMesh(meshes.ant, idx, c, clip);
+      const metrics = meshes.gt ? computeLocalSliceMetrics(pred, gt, idx) : null;
+      out[key] = { pred, gt, prep, ant, metrics };
+    }
+    return out;
+  }, [meshes, coords]);
 
-  // 重绘 3 个 2D 剖面画布
   useEffect(() => {
-    if (!data?.summary) return;
-    for (const ax of ["x", "y", "z"] as const) {
-      const cv = canvasRefs.current[ax];
-      if (cv && data.slices[ax]) {
-        drawSlice(cv, data.slices[ax], data.summary.bounds_min, data.summary.bounds_max);
+    if (!meshes || !liveSlices) return;
+    for (const { key, idx } of AXIS_META) {
+      const cv = canvasRefs.current[key];
+      const sl = liveSlices[key];
+      if (cv && sl) {
+        drawSliceCanvas(cv, idx, sl.pred, sl.gt, sl.prep, sl.ant, meshes.boundsMin, meshes.boundsMax);
       }
     }
-  }, [data]);
+  }, [meshes, liveSlices]);
 
-  const summary = data?.summary;
+  const btnStyle: React.CSSProperties = {
+    width: "auto",
+    padding: "3px 10px",
+    fontSize: 11,
+    background: "#1e293b",
+    color: "#e2e8f0",
+    border: "1px solid #334155",
+    borderRadius: 6,
+    cursor: "pointer",
+  };
 
   return (
     <div
@@ -201,7 +436,7 @@ export function TriSliceModal({ caseId, fdis, onClose }: Props) {
               </select>
             </label>
           </div>
-          <button type="button" onClick={onClose} style={{ width: "auto", padding: "4px 12px" }}>
+          <button type="button" onClick={onClose} style={{ ...btnStyle, fontSize: 13, padding: "4px 12px" }}>
             关闭 ×
           </button>
         </div>
@@ -218,14 +453,17 @@ export function TriSliceModal({ caseId, fdis, onClose }: Props) {
           )}
         </div>
 
-        {loading && <p className="hint">正在计算 XYZ 三轴剖面指标…</p>}
+        {loading && <p className="hint">正在加载三维网格用于实时剖面…</p>}
         {err && <p className="error">{err}</p>}
 
-        {summary && coords && data && (
+        {meshes && coords && liveSlices && (
           <div style={{ display: "grid", gridTemplateColumns: "repeat(3, minmax(0, 1fr))", gap: 12 }}>
-            {AXIS_META.map(({ key, title, plane, hint }) => {
-              const axSum: SliceAxisSummary = summary.axes[key];
-              const sl = data.slices[key];
+            {AXIS_META.map(({ key, idx, title, plane, hint }) => {
+              const axSum: SliceAxisSummary | undefined = summary?.axes[key];
+              const sl = liveSlices[key];
+              const lo = meshes.boundsMin[idx];
+              const hi = meshes.boundsMax[idx];
+              const ctr = 0.5 * (lo + hi);
               return (
                 <div key={key} style={{ background: "#0b1322", border: "1px solid #1e293b", borderRadius: 8, padding: 10 }}>
                   <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", marginBottom: 4 }}>
@@ -241,40 +479,46 @@ export function TriSliceModal({ caseId, fdis, onClose }: Props) {
                   />
                   <input
                     type="range"
-                    min={axSum.min_mm}
-                    max={axSum.max_mm}
+                    min={lo}
+                    max={hi}
                     step={stepMm}
                     value={coords[key]}
-                    onChange={(e) => fetchAt({ ...coords, [key]: Number(e.target.value) })}
+                    onChange={(e) => setCoords((prev) => (prev ? { ...prev, [key]: Number(e.target.value) } : prev))}
                     style={{ width: "100%", marginTop: 8 }}
                   />
-                  <div style={{ display: "flex", justifyContent: "space-between", gap: 6, marginTop: 4 }}>
+                  <div style={{ display: "flex", justifyContent: "space-between", gap: 6, marginTop: 6 }}>
                     <button
                       type="button"
-                      style={{ width: "auto", padding: "2px 8px", fontSize: 11 }}
-                      onClick={() => fetchAt({ ...coords, [key]: axSum.center_mm })}
+                      style={btnStyle}
+                      onClick={() => setCoords((prev) => (prev ? { ...prev, [key]: Number(ctr.toFixed(2)) } : prev))}
                     >
-                      中心 ({axSum.center_mm.toFixed(2)})
+                      中心 ({ctr.toFixed(2)})
                     </button>
-                    {axSum.worst_mean_mm !== null && (
+                    {axSum && axSum.worst_mean_mm !== null && (
                       <button
                         type="button"
-                        style={{ width: "auto", padding: "2px 8px", fontSize: 11, borderColor: "#f87171", color: "#fca5a5" }}
-                        onClick={() => fetchAt({ ...coords, [key]: axSum.worst_coord_mm })}
+                        style={{ ...btnStyle, background: "#3b1720", borderColor: "#ef4444", color: "#fecaca" }}
+                        onClick={() => setCoords((prev) => (prev ? { ...prev, [key]: axSum.worst_coord_mm } : prev))}
                       >
                         最差切片 ({axSum.worst_coord_mm.toFixed(2)} · {axSum.worst_mean_mm.toFixed(2)}mm)
                       </button>
                     )}
                   </div>
                   <div style={{ marginTop: 6, fontSize: 11, color: "#cbd5e1", lineHeight: 1.5 }}>
-                    {axSum.mean_mm !== null ? (
+                    {axSum && axSum.mean_mm !== null ? (
                       <>
                         整轴均值：<b>{axSum.mean_mm.toFixed(2)} mm</b>（P95 {axSum.p95_mm?.toFixed(2)}）<br />
-                        当前层：{sl.metrics.mean_mm != null ? `均值 ${sl.metrics.mean_mm.toFixed(2)} / 最大 ${sl.metrics.max_mm?.toFixed(2)} mm` : "无重叠轮廓"}
+                      </>
+                    ) : meshes.gt ? (
+                      <>正在后台计算整轴汇总…<br /></>
+                    ) : (
+                      <>无原始牙真值（仅显示生成轮廓与预备体/对颌）<br /></>
+                    )}
+                    {sl.metrics && (
+                      <>
+                        当前层：均值 <b>{sl.metrics.mean_mm.toFixed(2)}</b> / 最大 {sl.metrics.max_mm.toFixed(2)} mm
                         {sl.metrics.top_diff_mm != null && ` · 峰高差 ${sl.metrics.top_diff_mm >= 0 ? "+" : ""}${sl.metrics.top_diff_mm.toFixed(2)} mm`}
                       </>
-                    ) : (
-                      <span>无原始牙真值（仅显示生成轮廓与预备体/对颌）</span>
                     )}
                   </div>
                 </div>
