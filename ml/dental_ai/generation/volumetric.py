@@ -1351,7 +1351,10 @@ def rebuild_volume(
                 # （10534 对 17：估 0.017、网格上 0.059）。提出网格后用评分卡同一把尺子量，还有缝就按差值把这颗邻牙的停止阈值往下压，
                 # 从同一个场重来一次；重来的结果更贴（且没压进超过 0.05）才用
                 mesh_fb = bool(cfields) and os.environ.get("REBUILD_CONTACT_MESH", "1") == "1"
-                mesh_tol = float(os.environ.get("REBUILD_CONTACT_MESH_TOL", "0.03"))
+                # 缝的容差：量法改成确定的精确距离后没有采样抖动，从 0.03 收到 0.015（46 号示例对 45 量出 0.029，原来就不重来了）；
+                # 压进那一侧仍按 0.03（目标本来就是压进 0.03）
+                mesh_tol = float(os.environ.get("REBUILD_CONTACT_MESH_TOL", "0.015"))
+                mesh_pen_tol = float(os.environ.get("REBUILD_CONTACT_MESH_PEN_TOL", "0.03"))
                 true_tol = float(os.environ.get("REBUILD_CONTACT_TRUE_TOL", "0.02"))
                 # 放宽到头（1.0）后真实距离还有缝：格子比较在斜面上报的“越过”是假的（46 号示例对 47：格子里越过 0.11、
                 # 实际还隔 0.034），再允许格子上多越过几级；真不真压进由真实距离和网格回量把关。REBUILD_CONTACT_EXTRA=0 关
@@ -1445,7 +1448,7 @@ def rebuild_volume(
 
                     vw = trimesh.Trimesh(to_world(cand.vertices), np.asarray(cand.faces), process=False)
                     pts = np.asarray(trimesh.sample.sample_surface(vw, 60000, seed=0)[0])
-                    gm = {k: float(proximal(pts, float(vw.area), neighbors[k], np.asarray(frame.up, float))["gap"]) for k in cfields}
+                    gm = {k: float(proximal(pts, float(vw.area), neighbors[k], np.asarray(frame.up, float), mesh=vw)["gap"]) for k in cfields}
                     tt = _tick(tp, "mesh_gap", tt)
                     fb_hist.append({str(k): round(v, 3) for k, v in gm.items()})
                     # 越贴越好；压进按两倍算，压进超过 0.05 不要
@@ -1457,8 +1460,10 @@ def rebuild_volume(
                         lv, t_c, moved = stopped[k]
                         if g > mesh_tol and np.isfinite(t_c) and (grow_true_on or lv != levels_full[-1]) and cfields[k].near_loose is not None:
                             bias[k] = bias.get(k, 0.0) + (g - t_c if attempt == 0 else g - true_tol)
+                            # 至少要比上次停下的真实距离再往前走一半的缝，不然重来停在同一处（16 号示例对 17：三次都是 0.020）
+                            bias[k] = max(bias[k], true_tol - t_c + 0.5 * g)
                             redo = True
-                        elif g < -mesh_tol and moved and bias.get(k, 0.0) > -0.3:
+                        elif g < -mesh_pen_tol and moved and bias.get(k, 0.0) > -0.3:
                             # 压进：反过来把停止阈值往上抬（少放宽、少拉）
                             bias[k] = bias.get(k, 0.0) + g
                             redo = True
@@ -1499,7 +1504,7 @@ def rebuild_volume(
 
             vw = trimesh.Trimesh(to_world(vol_mesh.vertices), np.asarray(vol_mesh.faces), process=False)
             pts = np.asarray(trimesh.sample.sample_surface(vw, 60000, seed=0)[0])
-            info["contacts_iso"] = {str(k): round(float(proximal(pts, float(vw.area), nb, np.asarray(frame.up, float))["gap"]), 3)
+            info["contacts_iso"] = {str(k): round(float(proximal(pts, float(vw.area), nb, np.asarray(frame.up, float), mesh=vw)["gap"]), 3)
                                     for k, nb in neighbors.items() if nb is not None and len(nb.faces)}
         except Exception as exc:  # noqa: BLE001
             info["contacts_iso_error"] = str(exc)[:100]
@@ -1598,7 +1603,7 @@ def rebuild_volume(
 
             pts = np.asarray(trimesh.sample.sample_surface(out_world, 60000, seed=0)[0])
             # 不排除颈缘附近的点：前磨牙牙冠矮，接触点本来就靠近颈缘，排除 0.5 mm 后 45 号示例反而误报 0.28 / 0.50 mm 的缝
-            info["contacts_vol"] = {str(k): round(float(proximal(pts, float(out_world.area), nb, np.asarray(frame.up, float))["gap"]), 3)
+            info["contacts_vol"] = {str(k): round(float(proximal(pts, float(out_world.area), nb, np.asarray(frame.up, float), mesh=out_world)["gap"]), 3)
                                     for k, nb in neighbors.items() if nb is not None and len(nb.faces)}
         except Exception as exc:  # noqa: BLE001
             info["contacts_vol_error"] = f"{type(exc).__name__}: {exc}"[:120]

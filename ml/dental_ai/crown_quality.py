@@ -33,6 +33,7 @@ import numpy as np
 import trimesh
 from scipy import ndimage
 from scipy.spatial import cKDTree
+from trimesh.grouping import group_rows
 
 from .generation.contacts import signed_distance_to_surface
 from .margin.cervical import boundary_loops
@@ -60,22 +61,48 @@ def _crop(surface: trimesh.Trimesh, points: np.ndarray, reach: float) -> trimesh
     return surface.submesh([np.flatnonzero(keep)], append=True, repair=False)
 
 
-def proximal(points: np.ndarray, area: float, neighbor: trimesh.Trimesh, up: np.ndarray, band: float = 4.5, cell: float = 0.25,
-             exact: bool = True) -> dict:
-    """只看牙冠上部（最高处往下 band 以内）：邻接点都在这一段里，封闭的生成牙冠在牙龈下的底座不算。
-
-    有缝时 gap = 两个表面的最小距离。挤进邻牙的深度不能靠“在邻牙表面的哪一侧”来判断：邻牙是按标签切出来的开放曲面，
-    边界就在邻接点旁边，内外判断在那里不可靠（试过，会把贴得很好的牙冠判成穿入 1 mm 以上）。这里沿近远中方向
-    逐条线比较：同一条线上，牙冠朝邻牙一侧的表面越过了邻牙朝牙冠一侧的表面多少。"""
-    up = up / np.linalg.norm(up)
-    n_all = len(points)
-    points = points[points @ up >= np.percentile(points @ up, 98) - band]
-    area = area * len(points) / n_all
-    other = _sample(neighbor, 12000)
+def _surface_dist(points: np.ndarray, other: np.ndarray, neighbor: trimesh.Trimesh) -> np.ndarray:
     dist = cKDTree(other).query(points)[0]
     close = np.flatnonzero(dist <= 1.0)  # 靠近邻牙的点换成到三角面的精确距离（到采样点的距离有 0.1 mm 量级的下限）
     if len(close):
         dist[close] = closest_point(neighbor, points[close])[1]
+    return dist
+
+
+def proximal(points: np.ndarray, area: float, neighbor: trimesh.Trimesh, up: np.ndarray, band: float = 4.5, cell: float = 0.25,
+             exact: bool = True, mesh: trimesh.Trimesh | None = None, margin_band: float = 0.3) -> dict:
+    """只看牙冠上部（最高处往下 band 以内）：邻接点都在这一段里，封闭的生成牙冠在牙龈下的底座不算。
+
+    有缝时 gap = 两个表面的最小距离。挤进邻牙的深度不能靠“在邻牙表面的哪一侧”来判断：邻牙是按标签切出来的开放曲面，
+    边界就在邻接点旁边，内外判断在那里不可靠（试过，会把贴得很好的牙冠判成穿入 1 mm 以上）。这里沿近远中方向
+    逐条线比较：同一条线上，牙冠朝邻牙一侧的表面越过了邻牙朝牙冠一侧的表面多少。
+
+    给了 mesh（牙冠网格）时 gap 和压进深度另外在确定的点上量：网格的全部顶点 + 三角形中心，缝再加上邻牙顶点到牙冠三角面的距离。
+    随机采样在接触点附近会抖：16 号示例同一个牙冠只换采样种子，对 17 量出 0.019–0.038，表面间实际最近 0.008；
+    对 15 在 0 和压进 0.05 之间跳。contact_area 仍按均匀采样的 points 算（要按面积加权）。
+
+    mesh 是开口的（预备体牙冠在颈缘处开口）时，压进深度不算颈缘线 margin_band 以内的点：颈缘线由预备体定，
+    设计改不了它，邻牙分割在牙龈处又常和它叠在一起（45 号示例对 44：最深的点就在颈缘线上，−0.35）。缝照常算这些点
+    （前磨牙接触点本来就靠近颈缘）。"""
+    up = up / np.linalg.norm(up)
+    n_all = len(points)
+    floor = np.percentile(points @ up, 98) - band
+    points = points[points @ up >= floor]
+    area = area * len(points) / n_all
+    other = _sample(neighbor, 12000)
+    dist = _surface_dist(points, other, neighbor)
+    contact_area = float((dist <= CONTACT_MM).mean() * area)
+    dpts = points  # 量压进深度用的点
+    if mesh is not None and len(mesh.faces):
+        dp = np.vstack([np.asarray(mesh.vertices, float), np.asarray(mesh.triangles_center, float)])
+        # 原来的采样点也留着：粗网格（扫描的天然牙）上压进可能落在大三角形中间；细网格上确定的点已经足够密，采样点改不了结果
+        points = np.vstack([dp[dp @ up >= floor], points])
+        dist = _surface_dist(points, other, neighbor)
+        dpts = points
+        e = mesh.edges_sorted
+        rim = np.unique(e[group_rows(e, require_count=1)])
+        if len(rim):
+            dpts = points[cKDTree(np.asarray(mesh.vertices)[rim]).query(points)[0] > margin_band]
     axis = other.mean(axis=0) - points.mean(axis=0)
     axis -= (axis @ up) * up
     axis /= np.linalg.norm(axis)
@@ -90,7 +117,7 @@ def proximal(points: np.ndarray, area: float, neighbor: trimesh.Trimesh, up: np.
         return ih[ok], it[ok], (p @ axis)[ok]
 
     far = np.full(shape, -np.inf)  # 牙冠在每条线上朝邻牙一侧的表面
-    ih, it, sc = cells(points)
+    ih, it, sc = cells(dpts)
     np.maximum.at(far, (ih, it), sc)
     near = np.full(shape, np.inf)  # 邻牙在每条线上朝牙冠一侧的表面（只算在牙冠中心外侧的点）
     ih, it, sn = cells(other)
@@ -99,8 +126,17 @@ def proximal(points: np.ndarray, area: float, neighbor: trimesh.Trimesh, up: np.
     both = np.isfinite(far) & np.isfinite(near)
     depth = float((far - near)[both].max()) if both.any() else 0.0
     if depth > 0.03 and exact:
-        depth = _exact_line_depth(points, neighbor, axis, up, side, h0, t0, shape, cell, near, float(np.median(points @ axis)))
-    return {"gap": -depth if depth > 0.03 else float(dist.min()), "contact_area": float((dist <= CONTACT_MM).mean() * area)}
+        depth = _exact_line_depth(dpts, neighbor, axis, up, side, h0, t0, shape, cell, near, float(np.median(points @ axis)))
+    if depth > 0.03:
+        return {"gap": -depth, "contact_area": contact_area}
+    gap = float(dist.min())
+    if mesh is not None and len(mesh.faces):
+        # 邻牙三角面比牙冠粗，最近点常落在邻牙的顶点 / 边界上，从邻牙那边也量一次
+        nv = np.asarray(neighbor.vertices, float)
+        nv = nv[(nv @ up >= floor) & (cKDTree(points).query(nv)[0] <= gap + 0.1)]
+        if len(nv):
+            gap = min(gap, float(closest_point(mesh, nv)[1].min()))
+    return {"gap": gap, "contact_area": contact_area}
 
 
 def _exact_line_depth(points, neighbor, axis, up, side, h0, t0, shape, cell, near, med, max_rays: int = 6000) -> float:
@@ -280,7 +316,7 @@ def score_crown(
     for side, neighbor in (("mesial", mesial), ("distal", distal)):
         if neighbor is None or len(neighbor.faces) == 0:
             continue
-        proximal_score = proximal(points, area, neighbor, up)
+        proximal_score = proximal(points, area, neighbor, up, mesh=crown)
         row.update({f"{side}_{k}": v for k, v in proximal_score.items()})
         if proximal_audit:
             from .proximal_audit import audit_proximal
