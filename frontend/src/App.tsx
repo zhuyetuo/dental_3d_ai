@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { api, Case, Demo } from "./api";
+import { api, Case, Demo, SplinesegStatus } from "./api";
 import type { MarginMap } from "./editor/margins";
 import { LabelEditor } from "./editor/LabelEditor";
 import { GUM, SegCompare, SegEval } from "./editor/labels";
@@ -46,6 +46,8 @@ export function App() {
   const [showGenerated, setShowGenerated] = useState(true);
   const [segCompare, setSegCompare] = useState<SegCompare>("pred");
   const [segEval, setSegEval] = useState<SegEval | null>(null);
+  const [splineGpu, setSplineGpu] = useState<SplinesegStatus | null>(null);
+  const [releasingGpu, setReleasingGpu] = useState(false);
   /** 第 2 步里勾选的、要生成的缺失牙 */
   const [pick, setPick] = useState<Set<number>>(new Set());
   /** 正在提交“生成 / 重新分割”：按钮立刻给反馈，网络慢时也不会重复点 */
@@ -53,6 +55,24 @@ export function App() {
   const [error, setError] = useState<string | null>(null);
   const [dirty, setDirty] = useState(false);
   const onDirtyChange = useCallback((d: boolean) => setDirty(d), []);
+  const refreshGpu = useCallback(() => {
+    api.splinesegStatus().then(setSplineGpu).catch(() => {});
+  }, []);
+  useEffect(() => {
+    refreshGpu();
+  }, [refreshGpu]);
+
+  async function handleReleaseGpu() {
+    setReleasingGpu(true);
+    try {
+      const res = await api.releaseSplineseg();
+      setSplineGpu(res);
+    } catch (e) {
+      alert(String(e));
+    } finally {
+      setReleasingGpu(false);
+    }
+  }
   const version = current?.finished_at;
 
   // 有未保存的修改时，切换病例或关闭页面前确认
@@ -275,6 +295,22 @@ export function App() {
           Dental <b>3D</b> AI
           <small>口扫 → 分割 → 缺牙检测 → 牙冠设计</small>
         </h1>
+        {splineGpu?.available && (
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, margin: "0 0 10px" }}>
+            <span className="hint" style={{ margin: 0, fontSize: 12 }}>
+              分割服务显存：{splineGpu.loaded ? `已占用${splineGpu.gpu_mb ? ` ${splineGpu.gpu_mb} MB` : ""}` : "已释放 (0 MB)"}
+            </span>
+            <button
+              type="button"
+              onClick={handleReleaseGpu}
+              disabled={releasingGpu || !splineGpu.loaded}
+              title="主动释放 TeethSplineSeg（port 8002）占用的 GPU 显存，腾出显存用于训练；下次分割时自动重新加载"
+              style={{ padding: "3px 8px", fontSize: 12, width: "auto" }}
+            >
+              {releasingGpu ? "释放中…" : splineGpu.loaded ? "释放分割显存" : "已释放"}
+            </button>
+          </div>
+        )}
         {(
           [
             { key: "segment", title: "分割示例", defaultOpen: false },
