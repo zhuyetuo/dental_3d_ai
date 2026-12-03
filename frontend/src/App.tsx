@@ -4,6 +4,7 @@ import type { MarginMap } from "./editor/margins";
 import { LabelEditor } from "./editor/LabelEditor";
 import { GUM, SegCompare, SegEval } from "./editor/labels";
 import { Viewer } from "./Viewer";
+import { TriSliceModal } from "./components/TriSliceModal";
 import type { Compare } from "./three/scene";
 
 const COMPARE_TEXT: Record<Compare, string> = { off: "关", overlay: "叠加", heat: "偏差色图", original: "只看原始牙", side: "并排" };
@@ -48,6 +49,7 @@ export function App() {
   const [segEval, setSegEval] = useState<SegEval | null>(null);
   const [splineGpu, setSplineGpu] = useState<SplinesegStatus | null>(null);
   const [releasingGpu, setReleasingGpu] = useState(false);
+  const [showTriSlice, setShowTriSlice] = useState(false);
   /** 第 2 步里勾选的、要生成的缺失牙 */
   const [pick, setPick] = useState<Set<number>>(new Set());
   /** 正在提交“生成 / 重新分割”：按钮立刻给反馈，网络慢时也不会重复点 */
@@ -895,11 +897,26 @@ export function App() {
                 对比原始牙：{COMPARE_TEXT[compare]}
               </button>
             )}
+            <button
+              type="button"
+              className={showTriSlice ? "on" : ""}
+              onClick={() => setShowTriSlice(true)}
+              title="打开 XYZ 三轴 CT 式 2D 剖面对比（0.01~0.1 mm 步长，对比牙尖高度与邻接轮廓）"
+            >
+              三轴 CT 剖面
+            </button>
               </>
             )}
           </div>
         )}
       </main>
+      {showTriSlice && current && report && report.generated.length > 0 && (
+        <TriSliceModal
+          caseId={current.id}
+          fdis={report.generated.map((g) => g.fdi)}
+          onClose={() => setShowTriSlice(false)}
+        />
+      )}
     </div>
   );
 }

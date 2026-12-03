@@ -206,23 +206,84 @@ class _SdfDS:
         return {"prep": prep, "ctx": ctx, "ct": ct, "pos": pos, "nrm": nrm}
 
 
-def sdf_loss(pred: "torch.Tensor", gt: "torch.Tensor") -> "torch.Tensor":
+def triplanar_slice_loss(pred: "torch.Tensor", gt: "torch.Tensor") -> "torch.Tensor":
+    """XYZ 三轴 2D 剖面可微损失：直接把 X/Y/Z 三个正交轴面的 2D 轮廓差异反传回 3D 体积。
+
+    1. 三轴逐层 2D Soft-Dice：每一层非空切片权重相等，彻底解决牙尖峰顶体积小被 3D 平均淹没的问题。
+    2. 三轴 2D 轮廓边缘梯度 L1：惩罚邻接面鼓包/凹陷与 2D 轮廓畸变。
+    """
+    import torch
+
+    p_occ = torch.sigmoid(-8.0 * pred)
+    g_occ = torch.sigmoid(-8.0 * gt)
+
+    # 1) XYZ 三个正交轴面的逐层 2D Soft-Dice（仅在真值非空切片上平均）
+    dice_losses = []
+    for reduce_dims in ((3, 4), (2, 4), (2, 3)):  # X切片(YZ), Y切片(XZ), Z切片(XY)
+        inter = (p_occ * g_occ).sum(dim=reduce_dims)
+        g_sum = g_occ.sum(dim=reduce_dims)
+        p_sum = p_occ.sum(dim=reduce_dims)
+        valid = (g_sum > 1.0).float()
+        dice = (2.0 * inter + 1e-4) / (p_sum + g_sum + 1e-4)
+        dice_losses.append(((1.0 - dice) * valid).sum() / valid.sum().clamp(min=1.0))
+    l_tri_dice = (dice_losses[0] + dice_losses[1] + dice_losses[2]) / 3.0
+
+    # 2) 三轴 2D 轮廓边缘梯度匹配（对应 X/Y/Z 切片上的轮廓边界）
+    dp_x = p_occ[:, :, 1:, :, :] - p_occ[:, :, :-1, :, :]
+    dg_x = g_occ[:, :, 1:, :, :] - g_occ[:, :, :-1, :, :]
+    dp_y = p_occ[:, :, :, 1:, :] - p_occ[:, :, :, :-1, :]
+    dg_y = g_occ[:, :, :, 1:, :] - g_occ[:, :, :, :-1, :]
+    dp_z = p_occ[:, :, :, :, 1:] - p_occ[:, :, :, :, :-1]
+    dg_z = g_occ[:, :, :, :, 1:] - g_occ[:, :, :, :, :-1]
+    band_x = ((gt[:, :, 1:, :, :].abs() < 1.2) | (gt[:, :, :-1, :, :].abs() < 1.2)).float()
+    band_y = ((gt[:, :, :, 1:, :].abs() < 1.2) | (gt[:, :, :, :-1, :].abs() < 1.2)).float()
+    band_z = ((gt[:, :, :, :, 1:].abs() < 1.2) | (gt[:, :, :, :, :-1].abs() < 1.2)).float()
+    l_edge = (
+        (band_x * (dp_x - dg_x).abs()).sum() / band_x.sum().clamp(min=1.0)
+        + (band_y * (dp_y - dg_y).abs()).sum() / band_y.sum().clamp(min=1.0)
+        + (band_z * (dp_z - dg_z).abs()).sum() / band_z.sum().clamp(min=1.0)
+    ) / 3.0
+
+    return l_tri_dice + 1.5 * l_edge
+
+
+def sdf_loss(pred: "torch.Tensor", gt: "torch.Tensor", w_tri: float = 0.35) -> "torch.Tensor":
     import torch
     import torch.nn.functional as F
 
     near = (gt.abs() < 0.8).float()
-    w = 1.0 + 4.0 * near
+    # 牙尖高 Z 区域加权：每个样本顶部 30% 高度带的近表面权重提升 2.5 倍，防止牙尖被抹矮
+    z_idx = torch.linspace(0.0, 1.0, gt.shape[-1], device=gt.device, dtype=gt.dtype).view(1, 1, 1, 1, -1)
+    occ_z = ((gt < 0).float().amax(dim=(2, 3), keepdim=True))
+    z_top = (occ_z * z_idx).amax(dim=-1, keepdim=True).clamp(min=0.35)
+    z_bot = (occ_z * z_idx + (1.0 - occ_z)).amin(dim=-1, keepdim=True)
+    z_rel = (z_idx - z_bot) / (z_top - z_bot).clamp(min=0.1)
+    cusp_boost = 1.0 + 1.5 * (z_rel > 0.7).float() * near
+
+    w = (1.0 + 4.0 * near) * cusp_boost
     l_l1 = (w * (pred - gt).abs()).mean()
     # Zero-crossing occupancy BCE
     l_bce = F.binary_cross_entropy_with_logits(-5.0 * pred, (gt < 0).float())
-    # Eikonal gradient loss on near-surface band
+    # Eikonal gradient + 表面法线余弦方向损失（保留尖锐咬合嵴与平滑邻接凸度）
     gx = (pred[:, :, 2:, 1:-1, 1:-1] - pred[:, :, :-2, 1:-1, 1:-1]) / (2.0 * VOX)
     gy = (pred[:, :, 1:-1, 2:, 1:-1] - pred[:, :, 1:-1, :-2, 1:-1]) / (2.0 * VOX)
     gz = (pred[:, :, 1:-1, 1:-1, 2:] - pred[:, :, 1:-1, 1:-1, :-2]) / (2.0 * VOX)
     gnorm = torch.sqrt(gx * gx + gy * gy + gz * gz + 1e-8)
     band = (gt[:, :, 1:-1, 1:-1, 1:-1].abs() < 1.5).float()
     l_eik = (band * (gnorm - 1.0) ** 2).sum() / band.sum().clamp(min=1.0)
-    return l_l1 + 0.2 * l_bce + 0.05 * l_eik
+
+    ggx = (gt[:, :, 2:, 1:-1, 1:-1] - gt[:, :, :-2, 1:-1, 1:-1]) / (2.0 * VOX)
+    ggy = (gt[:, :, 1:-1, 2:, 1:-1] - gt[:, :, 1:-1, :-2, 1:-1]) / (2.0 * VOX)
+    ggz = (gt[:, :, 1:-1, 1:-1, 2:] - gt[:, :, 1:-1, 1:-1, :-2]) / (2.0 * VOX)
+    ggnorm = torch.sqrt(ggx * ggx + ggy * ggy + ggz * ggz + 1e-8)
+    cos_sim = (gx * ggx + gy * ggy + gz * ggz) / (gnorm * ggnorm + 1e-6)
+    near_in = (gt[:, :, 1:-1, 1:-1, 1:-1].abs() < 0.8).float()
+    l_nrm = (near_in * (1.0 - cos_sim)).sum() / near_in.sum().clamp(min=1.0)
+
+    total = l_l1 + 0.2 * l_bce + 0.05 * l_eik + 0.15 * l_nrm
+    if w_tri > 0.0:
+        total = total + w_tri * triplanar_slice_loss(pred, gt)
+    return total
 
 
 def train(cache_dir: Path, val_dir: Path, out: Path, epochs: int = 8, batch: int = 4, lr: float = 3e-4, f0: int = 32, max_train: int | None = None):

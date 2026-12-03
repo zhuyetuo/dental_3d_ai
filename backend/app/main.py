@@ -398,3 +398,104 @@ def get_file(case_id: str, path: str) -> FileResponse:
     if not file.is_file() or file.name == "case.json":
         raise HTTPException(404)
     return FileResponse(file)
+
+
+_SLICE_MESH_CACHE: dict[str, tuple] = {}
+
+
+def _load_case_slice_meshes(case_id: str, fdi: int, c: dict):
+    import trimesh
+
+    key = f"{case_id}:{fdi}:{c.get('finished_at', '')}"
+    if key in _SLICE_MESH_CACHE:
+        return _SLICE_MESH_CACHE[key]
+    gen_entry = next((g for g in (c.get("report") or {}).get("generated", []) if int(g.get("fdi", 0)) == fdi), None)
+    if not gen_entry:
+        raise HTTPException(404, f"未找到 {fdi} 号生成牙冠")
+    pred_path = storage.case_path(case_id, f"result/{gen_entry['file']}")
+    if not pred_path.exists():
+        raise HTTPException(404, f"生成牙冠文件不存在: {gen_entry['file']}")
+    pred = trimesh.load(str(pred_path), force="mesh", process=False)
+
+    gt = None
+    orig_name = (c.get("files") or {}).get(f"original_{fdi}")
+    if orig_name:
+        op = storage.case_path(case_id, orig_name)
+        if op.exists():
+            gt = trimesh.load(str(op), force="mesh", process=False)
+
+    prep = None
+    prep_file = gen_entry.get("prep_file") or f"prep_{fdi}.stl"
+    pp = storage.case_path(case_id, f"result/{prep_file}")
+    if pp.exists():
+        prep = trimesh.load(str(pp), force="mesh", process=False)
+
+    ant = None
+    ant_name = (c.get("files") or {}).get("antagonist")
+    if ant_name:
+        ap = storage.case_path(case_id, ant_name)
+        if ap.exists():
+            ant = trimesh.load(str(ap), force="mesh", process=False)
+
+    if len(_SLICE_MESH_CACHE) >= 4:
+        _SLICE_MESH_CACHE.pop(next(iter(_SLICE_MESH_CACHE)))
+    _SLICE_MESH_CACHE[key] = (pred, gt, prep, ant)
+    return pred, gt, prep, ant
+
+
+@app.get("/api/cases/{case_id}/slices/{fdi}")
+def case_triplanar_slices(
+    case_id: str,
+    fdi: int,
+    x: float | None = None,
+    y: float | None = None,
+    z: float | None = None,
+    step: float = 0.25,
+    only_contours: bool = False,
+) -> dict:
+    from dental_ai.slice_eval import evaluate_triplanar, get_slice_contours
+
+    c = storage.load_case(case_id)
+    if c is None:
+        raise HTTPException(404, "case not found")
+    pred, gt, prep, ant = _load_case_slice_meshes(case_id, fdi, c)
+    summary = None
+    if not only_contours:
+        if gt is not None:
+            summary = evaluate_triplanar(pred, gt, step_mm=max(0.05, min(1.0, float(step))))
+        else:
+            bmin, bmax = pred.bounds[0], pred.bounds[1]
+            ctr = 0.5 * (bmin + bmax)
+            summary = {
+                "step_mm": step,
+                "bounds_min": [round(float(v), 3) for v in bmin],
+                "bounds_max": [round(float(v), 3) for v in bmax],
+                "cusp_max_diff_mm": None,
+                "cusp_p95_diff_mm": None,
+                "axes": {
+                    ax: {
+                        "n_slices": 0,
+                        "min_mm": round(float(bmin[i]), 3),
+                        "max_mm": round(float(bmax[i]), 3),
+                        "center_mm": round(float(ctr[i]), 3),
+                        "mean_mm": None,
+                        "p95_mm": None,
+                        "max_mm_err": None,
+                        "worst_coord_mm": round(float(ctr[i]), 3),
+                        "worst_mean_mm": None,
+                    }
+                    for i, ax in enumerate(("x", "y", "z"))
+                },
+            }
+    bmin = pred.bounds[0] if gt is None else (pred.bounds[0] if summary is None else summary["bounds_min"])
+    bmax = pred.bounds[1] if gt is None else (pred.bounds[1] if summary is None else summary["bounds_max"])
+    coords = {
+        "x": float(x) if x is not None else float(0.5 * (bmin[0] + bmax[0])),
+        "y": float(y) if y is not None else float(0.5 * (bmin[1] + bmax[1])),
+        "z": float(z) if z is not None else float(0.5 * (bmin[2] + bmax[2])),
+    }
+    slices = {
+        ax: get_slice_contours(pred, gt, ax, coords[ax], prep=prep, antagonist=ant)
+        for ax in ("x", "y", "z")
+    }
+    return {"fdi": fdi, "has_gt": gt is not None, "summary": summary, "slices": slices}

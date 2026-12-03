@@ -130,6 +130,20 @@ export const api = {
     `/api/cases/${id}/files/${path}${version ? `?v=${encodeURIComponent(version)}` : ""}`,
   splinesegStatus: () => fetch("/api/gpu/splineseg").then((r) => json<SplinesegStatus>(r)),
   releaseSplineseg: () => fetch("/api/gpu/splineseg/release", { method: "POST" }).then((r) => json<SplinesegStatus>(r)),
+  triplanarSlices: (
+    id: string,
+    fdi: number,
+    opts?: { x?: number; y?: number; z?: number; step?: number; onlyContours?: boolean },
+  ) => {
+    const q = new URLSearchParams();
+    if (opts?.x !== undefined) q.set("x", String(opts.x));
+    if (opts?.y !== undefined) q.set("y", String(opts.y));
+    if (opts?.z !== undefined) q.set("z", String(opts.z));
+    if (opts?.step !== undefined) q.set("step", String(opts.step));
+    if (opts?.onlyContours) q.set("only_contours", "true");
+    const qs = q.toString();
+    return fetch(`/api/cases/${id}/slices/${fdi}${qs ? `?${qs}` : ""}`).then((r) => json<TriSliceResponse>(r));
+  },
 };
 
 export interface SplinesegStatus {
@@ -138,4 +152,45 @@ export interface SplinesegStatus {
   gpu_mb?: number;
   device?: string;
   error?: string;
+}
+
+export interface SliceAxisSummary {
+  n_slices: number;
+  min_mm: number;
+  max_mm: number;
+  center_mm: number;
+  mean_mm: number | null;
+  p95_mm: number | null;
+  max_mm_err: number | null;
+  worst_coord_mm: number;
+  worst_mean_mm: number | null;
+}
+
+export interface SliceContours {
+  axis: "x" | "y" | "z";
+  coord_mm: number;
+  pred: number[][];
+  gt: number[][];
+  prep: number[][];
+  antagonist: number[][];
+  metrics: {
+    mean_mm?: number | null;
+    p95_mm?: number | null;
+    max_mm?: number | null;
+    top_diff_mm?: number | null;
+  };
+}
+
+export interface TriSliceResponse {
+  fdi: number;
+  has_gt: boolean;
+  summary: {
+    step_mm: number;
+    bounds_min: number[];
+    bounds_max: number[];
+    cusp_max_diff_mm: number | null;
+    cusp_p95_diff_mm: number | null;
+    axes: Record<"x" | "y" | "z", SliceAxisSummary>;
+  } | null;
+  slices: Record<"x" | "y" | "z", SliceContours>;
 }
