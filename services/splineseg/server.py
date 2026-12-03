@@ -47,100 +47,192 @@ def count_vertices(obj: bytes) -> int:
     return sum(1 for line in obj.decode(errors="replace").splitlines() if line.startswith("v "))
 
 
-import gc
+import multiprocessing as mp
+
+
+def _worker_loop(conn, ss_dir: str, ckpt: str, device: str, scheme: dict):
+    """独立子进程：持有 CUDA 上下文与常驻模型；主进程 terminate() 即可让驱动彻底回收 100% 显存（nvidia-smi 归 0）。"""
+    import types
+
+    sys.path.insert(0, ss_dir)
+    os.chdir(ss_dir)
+    import torch
+    from dataset.point_dataset import Teeth3DSDataset
+    from inference import (
+        reset_global_seed,
+        run_original_inference_single_sample,
+        run_postprocessing,
+        run_upsampling,
+    )
+    from models.ptv3.ptv3_tooth_seg_network_arch_cac_final import LitPTV3ToothSegmentationNetwork_Arch_CAC_Final
+
+    torch.set_float32_matmul_precision("medium")
+    torch.backends.cudnn.deterministic = True
+    torch.backends.cudnn.benchmark = False
+    model = LitPTV3ToothSegmentationNetwork_Arch_CAC_Final.load_from_checkpoint(ckpt)
+    dev = torch.device("cpu" if device == "cpu" else f"cuda:{int(device)}")
+    model.to(dev).eval()
+
+    def _gpu_mb_local() -> float:
+        if torch.cuda.is_available() and device != "cpu":
+            return round(torch.cuda.memory_reserved(int(device)) / (1024 * 1024), 1)
+        return 0.0
+
+    conn.send({"ready": True, "gpu_mb": _gpu_mb_local()})
+
+    while True:
+        try:
+            req = conn.recv()
+        except EOFError:
+            break
+        if req is None:
+            break
+        cmd = req.get("cmd")
+        if cmd == "stats":
+            conn.send({"ok": True, "gpu_mb": _gpu_mb_local()})
+            continue
+        if cmd == "segment":
+            obj: bytes = req["obj"]
+            jaw: str = req["jaw"]
+            try:
+                with tempfile.TemporaryDirectory() as tmp:
+                    tmp_p = Path(tmp)
+                    case = f"case_{jaw}"
+                    raw = tmp_p / "root" / "raw"
+                    (raw / jaw / "case").mkdir(parents=True)
+                    (raw / ("upper" if jaw == "lower" else "lower")).mkdir()
+                    (raw / jaw / "case" / f"{case}.obj").write_bytes(obj)
+                    n = count_vertices(obj)
+                    (raw / jaw / "case" / f"{case}.json").write_text(
+                        json.dumps({"jaw": jaw, "labels": [0] * n, "instances": [0] * n})
+                    )
+                    for j in ("upper", "lower"):
+                        (raw / f"testing_{j}.txt").write_text(f"{case}\n" if j == jaw else "")
+                        (raw / f"training_{j}.txt").write_text("")
+                    t0 = time.time()
+                    ds = Teeth3DSDataset(
+                        root=str(tmp_p / "root"),
+                        processed_folder="processed_32000_points_7dim_arch_gsn_jawtype",
+                        feature_dim=7,
+                        append_jaw_feature=True,
+                        verbose=False,
+                        in_memory=False,
+                        target_point_count=32000,
+                        force_process=False,
+                        is_train=False,
+                        train_test_split=1,
+                        use_global_scale_normalization=True,
+                        selected_sample_names=[case],
+                    )
+                    out = {k: tmp_p / "out" / k for k in ("original", "upsampled", "postprocessed")}
+                    for d in out.values():
+                        d.mkdir(parents=True)
+                    args = types.SimpleNamespace(
+                        upsample_workers=4,
+                        postprocess_workers=1,
+                        root_folder=str(tmp_p / "root"),
+                        keep_secondary_components=True,
+                    )
+                    reset_global_seed(42)
+                    t1 = time.time()
+                    run_original_inference_single_sample(model, ds, out["original"], dev)
+                    t2 = time.time()
+                    run_upsampling(ds, out["original"], out["upsampled"], args)
+                    run_postprocessing(out["upsampled"], out["postprocessed"], args)
+                    classes = np.loadtxt(out["postprocessed"] / f"{case}.txt", dtype=np.int64).reshape(-1)
+                    print(
+                        f"segment {jaw}: {len(classes)} 个顶点，预处理 {t1 - t0:.1f} 秒 推理 {t2 - t1:.1f} 秒 合计 {time.time() - t0:.1f} 秒",
+                        flush=True,
+                    )
+                if len(classes) != n:
+                    raise RuntimeError(f"预测 {len(classes)} 个顶点，OBJ 有 {n} 个")
+                table = np.array([0] + scheme[jaw])
+                valid = (classes >= 1) & (classes <= 16)
+                labels = np.where(valid, table[np.clip(classes, 0, 16)], 0)
+                conn.send({"ok": True, "labels": labels, "gpu_mb": _gpu_mb_local()})
+            except Exception as exc:  # noqa: BLE001
+                conn.send({"ok": False, "error": f"{type(exc).__name__}: {exc}"})
+
 
 _RES: dict = {}
 
 
+def _ensure_worker():
+    proc = _RES.get("proc")
+    if proc is not None and proc.is_alive():
+        return _RES
+    _kill_worker_unlocked()
+    ctx = mp.get_context("spawn")
+    parent_conn, child_conn = ctx.Pipe()
+    proc = ctx.Process(
+        target=_worker_loop,
+        args=(child_conn, str(SS), str(CKPT), str(DEVICE), _scheme()),
+        daemon=True,
+    )
+    proc.start()
+    child_conn.close()
+    msg = parent_conn.recv()
+    _RES.update(proc=proc, conn=parent_conn, gpu_mb=float(msg.get("gpu_mb", 0.0)))
+    return _RES
+
+
+def _kill_worker_unlocked() -> bool:
+    proc = _RES.pop("proc", None)
+    conn = _RES.pop("conn", None)
+    _RES.pop("gpu_mb", None)
+    had = proc is not None
+    if conn is not None:
+        try:
+            conn.send(None)
+        except Exception:
+            pass
+        try:
+            conn.close()
+        except Exception:
+            pass
+    if proc is not None:
+        proc.join(timeout=2)
+        if proc.is_alive():
+            proc.terminate()
+            proc.join(timeout=3)
+        if proc.is_alive():
+            proc.kill()
+            proc.join(timeout=2)
+    return had
+
+
+def _resident():
+    with LOCK:
+        return _ensure_worker()
+
+
+def _is_loaded() -> bool:
+    proc = _RES.get("proc")
+    return proc is not None and proc.is_alive()
+
+
 def _gpu_mb() -> float:
-    try:
-        import torch
-        if torch.cuda.is_available() and DEVICE != "cpu":
-            return round(torch.cuda.memory_allocated(int(DEVICE)) / (1024 * 1024), 1)
-    except Exception:
-        pass
-    return 0.0
+    if not _is_loaded():
+        return 0.0
+    return float(_RES.get("gpu_mb", 0.0))
 
 
 def unload_resident() -> dict:
     with LOCK:
-        had = "model" in _RES
-        if had:
-            try:
-                _RES["model"].to("cpu")
-            except Exception:
-                pass
-            _RES.clear()
-        gc.collect()
-        try:
-            import torch
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
-                torch.cuda.ipc_collect()
-        except Exception:
-            pass
-    return {"ok": True, "released": had, "loaded": "model" in _RES, "gpu_mb": _gpu_mb()}
-
-
-def _resident():
-    """常驻：模型只加载一次（作者的 inference.py 每次都要重新加载，单个病例一大半时间花在这）。"""
-    if "model" not in _RES:
-        sys.path.insert(0, str(SS))
-        os.chdir(SS)
-        import torch
-        from inference import reset_global_seed  # noqa: F401
-        from models.ptv3.ptv3_tooth_seg_network_arch_cac_final import LitPTV3ToothSegmentationNetwork_Arch_CAC_Final
-
-        torch.set_float32_matmul_precision("medium")
-        torch.backends.cudnn.deterministic = True
-        torch.backends.cudnn.benchmark = False
-        model = LitPTV3ToothSegmentationNetwork_Arch_CAC_Final.load_from_checkpoint(CKPT)
-        dev = torch.device("cpu" if DEVICE == "cpu" else f"cuda:{int(DEVICE)}")
-        model.to(dev).eval()
-        _RES.update(model=model, device=dev)
-    return _RES
+        had = _kill_worker_unlocked()
+    return {"ok": True, "released": had, "loaded": False, "gpu_mb": 0.0}
 
 
 def segment_resident(obj: bytes, jaw: str) -> np.ndarray:
-    import types
-
-    r = _resident()  # 先加载（也把作者的代码目录加进 sys.path），再导入它的模块
-    from dataset.point_dataset import Teeth3DSDataset
-    from inference import reset_global_seed, run_original_inference_single_sample, run_postprocessing, run_upsampling
-
-    with LOCK, tempfile.TemporaryDirectory() as tmp:
-        tmp = Path(tmp)
-        case = f"case_{jaw}"
-        raw = tmp / "root" / "raw"
-        (raw / jaw / "case").mkdir(parents=True)
-        (raw / ("upper" if jaw == "lower" else "lower")).mkdir()
-        (raw / jaw / "case" / f"{case}.obj").write_bytes(obj)
-        n = count_vertices(obj)
-        (raw / jaw / "case" / f"{case}.json").write_text(json.dumps({"jaw": jaw, "labels": [0] * n, "instances": [0] * n}))
-        for j in ("upper", "lower"):
-            (raw / f"testing_{j}.txt").write_text(f"{case}\n" if j == jaw else "")
-            (raw / f"training_{j}.txt").write_text("")
-        t0 = time.time()
-        ds = Teeth3DSDataset(root=str(tmp / "root"), processed_folder="processed_32000_points_7dim_arch_gsn_jawtype", feature_dim=7,
-                             append_jaw_feature=True, verbose=False, in_memory=False, target_point_count=32000, force_process=False,
-                             is_train=False, train_test_split=1, use_global_scale_normalization=True, selected_sample_names=[case])
-        out = {k: tmp / "out" / k for k in ("original", "upsampled", "postprocessed")}
-        for d in out.values():
-            d.mkdir(parents=True)
-        args = types.SimpleNamespace(upsample_workers=4, postprocess_workers=1, root_folder=str(tmp / "root"), keep_secondary_components=True)
-        reset_global_seed(42)
-        t1 = time.time()
-        run_original_inference_single_sample(r["model"], ds, out["original"], r["device"])
-        t2 = time.time()
-        run_upsampling(ds, out["original"], out["upsampled"], args)
-        run_postprocessing(out["upsampled"], out["postprocessed"], args)
-        classes = np.loadtxt(out["postprocessed"] / f"{case}.txt", dtype=np.int64).reshape(-1)
-        print(f"segment {jaw}: {len(classes)} 个顶点，预处理 {t1 - t0:.1f} 秒 推理 {t2 - t1:.1f} 秒 合计 {time.time() - t0:.1f} 秒", flush=True)
-    if len(classes) != n:
-        raise RuntimeError(f"预测 {len(classes)} 个顶点，OBJ 有 {n} 个")
-    table = np.array([0] + _scheme()[jaw])
-    valid = (classes >= 1) & (classes <= 16)
-    return np.where(valid, table[np.clip(classes, 0, 16)], 0)
+    with LOCK:
+        r = _ensure_worker()
+        r["conn"].send({"cmd": "segment", "obj": obj, "jaw": jaw})
+        res = r["conn"].recv()
+        if not res.get("ok"):
+            raise RuntimeError(res.get("error", "worker error"))
+        if "gpu_mb" in res:
+            _RES["gpu_mb"] = float(res["gpu_mb"])
+        return res["labels"]
 
 
 def segment(obj: bytes, jaw: str) -> np.ndarray:
@@ -195,7 +287,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if urlparse(self.path).path == "/health":
-            self._send(200, {"ok": True, "ckpt": CKPT, "device": DEVICE, "loaded": "model" in _RES, "gpu_mb": _gpu_mb()})
+            self._send(200, {"ok": True, "ckpt": CKPT, "device": DEVICE, "loaded": _is_loaded(), "gpu_mb": _gpu_mb()})
         else:
             self._send(404, {"error": "not found"})
 
