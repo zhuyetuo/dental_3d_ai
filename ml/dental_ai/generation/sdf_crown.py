@@ -321,8 +321,11 @@ def train(
     va_files = sorted(val_dir.glob("*.npz"))[:200]
     print(json.dumps({"train": len(tr_files), "val": len(va_files), "grid": GRID, "vox_mm": round(VOX, 4), "f0": f0}), flush=True)
 
-    tr_dl = DataLoader(_SdfDS(tr_files, True), batch_size=batch, shuffle=True, num_workers=2, drop_last=True)
-    va_dl = DataLoader(_SdfDS(va_files, False), batch_size=batch, shuffle=False, num_workers=2)
+    def _collate(items):
+        return {k: [torch.as_tensor(d[k]) for d in items] for k in items[0]}
+
+    tr_dl = DataLoader(_SdfDS(tr_files, True), batch_size=batch, shuffle=True, num_workers=2, drop_last=True, collate_fn=_collate)
+    va_dl = DataLoader(_SdfDS(va_files, False), batch_size=batch, shuffle=False, num_workers=2, collate_fn=_collate)
 
     model = build_sdf_unet(f0).to(device)
     if init_ckpt is not None and init_ckpt.exists():
