@@ -489,16 +489,17 @@ def _fill_proximal(mesh, labels, fdi, axis, up, u, w, margin_height, truth_pts, 
     r = np.linalg.norm(d - np.outer(h, up), axis=1)
     centers = (np.arange(bins) + 0.5) / bins * 2 * np.pi - np.pi
     mh = margin_height(centers)
-    h0 = float(mh.min())
-    nh = int(np.ceil((float(h.max()) - h0) / dh)) + 1
+    # 行按“颈缘线以上的高度”分（和颈缘线平行），最底一行就落在颈缘线上，补片下沿不会是台阶
+    rel = h - margin_height(th)
+    nh = int(np.ceil(float(rel.max()) / dh)) + 1
     if nh < 3:
         return mesh, labels, truth_pts
     kb = np.floor((th + np.pi) / (2 * np.pi) * bins).astype(int) % bins
-    kh = np.floor((h - h0) / dh).astype(int)
+    kh = np.floor(rel / dh + 0.5).astype(int)
     ok = (kh >= 0) & (kh < nh)
     R = np.full((bins, nh), np.nan)
     np.fmax.at(R, (kb[ok], kh[ok]), r[ok])
-    hc = h0 + (np.arange(nh) + 0.5) * dh
+    hrel = np.arange(nh) * dh
     filled = np.zeros_like(R, dtype=bool)
     Rf = R.copy()
     for j in range(nh):
@@ -509,7 +510,7 @@ def _fill_proximal(mesh, labels, fdi, axis, up, u, w, margin_height, truth_pts, 
         interp = np.interp(np.arange(bins), xs, R[xs, j], period=bins)
         for b in range(bins):
             col = np.isfinite(R[b])
-            if occ[b] or not col.any() or hc[j] < mh[b] or j > np.nonzero(col)[0].max():
+            if occ[b] or not col.any() or j > np.nonzero(col)[0].max():
                 continue
             Rf[b, j] = interp[b]
             filled[b, j] = True
@@ -523,7 +524,7 @@ def _fill_proximal(mesh, labels, fdi, axis, up, u, w, margin_height, truth_pts, 
             if np.isfinite(Rf[b, j]):
                 idx[b, j] = len(pts)
                 a = centers[b]
-                pts.append(axis + Rf[b, j] * (np.cos(a) * u + np.sin(a) * w) + hc[j] * up)
+                pts.append(axis + Rf[b, j] * (np.cos(a) * u + np.sin(a) * w) + (mh[b] + hrel[j]) * up)
     faces = []
     for b in range(bins):
         b2 = (b + 1) % bins
@@ -553,7 +554,7 @@ def _fill_proximal(mesh, labels, fdi, axis, up, u, w, margin_height, truth_pts, 
         if len(js) and (not np.isfinite(R[b, : js.min()]).any()):
             j = js.min()
             a = centers[b]
-            bottoms.append(axis + Rf[b, j] * (np.cos(a) * u + np.sin(a) * w) + hc[j] * up)
+            bottoms.append(axis + Rf[b, j] * (np.cos(a) * u + np.sin(a) * w) + (mh[b] + hrel[j]) * up)
     tp = truth_pts[keep]
     if bottoms:
         tp = np.vstack([tp, np.asarray(bottoms)])
