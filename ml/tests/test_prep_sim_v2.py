@@ -61,6 +61,28 @@ def test_v2_flatter_occlusal_than_flatten0(arch):
     assert spread[1] < spread[0]
 
 
+def test_retract_lowers_margin(arch):
+    """排龈：本牙多出一圈根面（原来是牙龈），牙颈线往根方下移约 depth，别的牙不动；预备体颈缘线随之变低。"""
+    from dental_ai.synthetic import retract_gingiva
+
+    mesh, labels = arch
+    up = _frame(mesh, labels)
+    m2, l2 = retract_gingiva(mesh, labels, "lower", 46, depth=1.5)
+    assert len(m2.vertices) == len(mesh.vertices) and len(m2.faces) == len(mesh.faces)
+    gained = (l2 == 46) & (labels == 0)
+    assert gained.sum() > 20 and ((l2 != labels) == gained).all()
+    t0 = labels == 46
+    h0 = np.asarray(mesh.vertices)[t0] @ up
+    h1 = np.asarray(m2.vertices)[l2 == 46] @ up
+    assert h1.min() < h0.min() - 0.4  # 牙颈线起伏大，最低点按各方位中位数算，只看确实往下长了
+    teeth = (labels > 0) & (labels != 46)
+    assert np.allclose(np.asarray(mesh.vertices)[teeth], np.asarray(m2.vertices)[teeth])
+    _, tr0 = simulate_preparation_v2(mesh, labels, "lower", 46)
+    _, tr1, l3 = simulate_preparation_v2(mesh, labels, "lower", 46, retract=1.5, return_labels=True)
+    assert (l3 == l2).all()
+    assert np.median(tr0 @ up) - np.median(tr1 @ up) > 0.8
+
+
 def test_gsmooth_constant_and_resolution_free():
     rng = np.random.default_rng(0)
     p = rng.uniform(-5, 5, (4000, 3))

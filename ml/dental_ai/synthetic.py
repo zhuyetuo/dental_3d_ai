@@ -207,8 +207,13 @@ REAL_PREP_KW = dict(proximal_from="gum", proximal_band=0.3, occlusal=2.5, occlus
 # v2（平咬合台 + 轮廓随牙 + 聚合角包络）实测：occlusal 1.2→咬合磨除 1.42、1.6→1.87；axial 0.9→近远中 1.13 / 颊舌 1.17
 # （真实 1.59 / 1.24），插值取下面这组。仍缺的是高度：模拟 3.0 mm vs 真实 4.3 mm，真实颈缘平均在龈下约 2 mm，
 # 需要另做“排龈 / 龈下颈缘”模拟；切牙也还差（顶部比例 0.2 vs 0.09）。
-REAL_PREP_KW_V2 = dict(occlusal=1.5, axial=1.0, taper_deg=3.0, round_sigma=0.0, flatten=0.7, scallop=0.15,
-                       margin_above_gum=0.0, proximal_band=0.3)
+# 12-04 加排龈（retract_gingiva，龈下 1.5 mm）：按公开各牙位代型 + CF16 的形状统计（中位数偏差 / 四分位距），
+# 同一组 v2 参数 loss 2.12 → 1.19；磨牙高度 2.67 → 3.62（真实 4.14）、聚合角 64° → 22°（真实 36°），
+# 前磨牙 3.04 → 3.70（真实 4.33）、57° → 27°（真实 27°）。聚合角包络放到 11°（排龈后根面直，3° 时总聚合角只剩 10–18°）。
+# 还差：邻面颈缘起伏 2.5 mm（真实 1.3–1.5，和 scallop 参数无关——口扫在接触点以下没有牙面，邻面颈缘只能落在扫描到的地方），
+# 前牙仍是薄片、偏矮。用排龈时目标牙冠要用新标签（simulate_preparation_v2(..., return_labels=True)），根面那一圈算牙冠。
+REAL_PREP_KW_V2 = dict(occlusal=1.5, axial=1.0, taper_deg=11.0, round_sigma=0.0, flatten=0.7, scallop=0.0,
+                       margin_above_gum=0.0, proximal_band=0.3, retract=1.5)
 
 
 def simulate_preparation(
@@ -361,6 +366,112 @@ def _gsmooth(src: np.ndarray, val: np.ndarray, query: np.ndarray, sigma: float, 
     return out.reshape((len(query),) + val.shape[1:])
 
 
+def retract_gingiva(
+    mesh: trimesh.Trimesh,
+    labels: np.ndarray,
+    jaw: Jaw,
+    fdi: int,
+    depth: float = 1.5,
+    band: float | None = None,
+    root_taper_deg: float = 8.0,
+    keep_scallop: float = 1.0,
+    papilla: float = 1.5,
+) -> tuple[trimesh.Trimesh, np.ndarray]:
+    """排龈 / 龈下颈缘（12-04）：自然牙口扫只拍到龈缘，真实预备体颈缘平均在龈下约 2 mm（CF16 技师牙冠高出颈缘 6.6 mm，
+    自然牙冠高出牙颈线 4.4 mm），模拟出来的代型整体矮 1.3 mm。这里把紧贴本牙、离牙颈线 band mm 以内的牙龈顶点
+    挪到牙颈线往根方延伸 depth mm 的根面上（半径按各方位的牙颈半径、按 root_taper_deg 往根方收），改标成本牙。
+    再往外的牙龈不动，中间被拉开的三角形就是排龈后的龈沟壁。顶点数、三角形不变，返回 (网格, 新标签)。
+    之后照常调 simulate_preparation(_v2)，颈缘线自然落到新的牙颈线（龈下 depth mm）。
+    keep_scallop < 1：新牙颈线只保留原来起伏的这个比例（邻面标签边界一直升到接触点，原样往下平移起伏 2.5 mm，
+    真实颈缘 1.3–1.5 mm）：邻面高处往下延伸得更多。"""
+    from .geometry import estimate_arch_frame
+
+    labels = np.asarray(labels).copy()
+    if depth <= 0:
+        return mesh, labels
+    band = depth if band is None else band
+    mesh = mesh.copy()
+    up = estimate_arch_frame(mesh, labels, jaw).occlusal
+    v = np.asarray(mesh.vertices).copy()
+    t = np.nonzero(labels == fdi)[0]
+    if len(t) < 30:
+        raise ValueError(f"{fdi}: 牙面点太少")
+    axis = v[t].mean(axis=0)
+    u = np.cross(up, [1.0, 0.0, 0.0])
+    if np.linalg.norm(u) < 1e-6:
+        u = np.cross(up, [0.0, 1.0, 0.0])
+    u = u / np.linalg.norm(u)
+    w = np.cross(up, u)
+
+    def polar(p):
+        d = p - axis
+        hz = d - np.outer(d @ up, up)
+        return np.arctan2(d @ w, d @ u), d @ up, hz
+
+    # 牙颈线 = 本牙和牙龈相邻的本牙顶点
+    e = mesh.edges_unique
+    le = labels[e]
+    bnd = np.unique(np.concatenate([e[(le[:, 0] == fdi) & (le[:, 1] == 0), 0], e[(le[:, 1] == fdi) & (le[:, 0] == 0), 1]]))
+    if len(bnd) < 10:
+        raise ValueError(f"{fdi}: 找不到牙颈线")
+    tb, hb, hzb = polar(v[bnd])
+    rb = np.linalg.norm(hzb, axis=1)
+    bins = 72
+    kb = np.floor((tb + np.pi) / (2 * np.pi) * bins).astype(int) % bins
+    R = np.full(bins, np.nan)
+    Hc = np.full(bins, np.nan)
+    for b in range(bins):
+        s = kb == b
+        if s.any():
+            R[b], Hc[b] = np.median(rb[s]), np.median(hb[s])
+    ok = np.isfinite(R)
+    if ok.sum() < 3:
+        raise ValueError(f"{fdi}: 牙颈线方位太少")
+    xs = np.arange(bins)
+    R = np.interp(xs, xs[ok], R[ok], period=bins)
+    Hc = np.interp(xs, xs[ok], Hc[ok], period=bins)
+    R = (np.roll(R, 1) + 2 * R + np.roll(R, -1)) / 4
+    Hc = (np.roll(Hc, 1) + 2 * Hc + np.roll(Hc, -1)) / 4
+
+    # 要挪的牙龈：离牙颈线 band 以内，且最近的牙是本牙（牙间乳头按最近的牙分）
+    g = np.nonzero(labels == 0)[0]
+    if len(g) == 0:
+        return mesh, labels
+    lo = float(Hc.min())
+    d, _ = cKDTree(v[bnd]).query(v[g], distance_upper_bound=band + papilla)
+    near = np.isfinite(d)
+    g, d = g[near], d[near]
+    teeth = np.nonzero(labels > 0)[0]
+    own = labels[teeth[cKDTree(v[teeth]).query(v[g])[1]]] == fdi
+    # 牙间乳头（离本牙近、但最近的牙是邻牙的牙龈）：排龈时一起压下去，压到本牙新牙颈线以下 0.2 mm，
+    # 不然邻面那一段颈缘线卡在接触点高度（口扫拍不到邻面下部，乳头网格一直连到接触点）
+    pap = g[~own]
+    if len(pap) and papilla > 0:
+        tp, hp, _ = polar(v[pap])
+        xp = (tp + np.pi) / (2 * np.pi) * bins - 0.5
+        hpa = np.interp(xp, xs, Hc, period=bins)
+        bottom = hpa - depth - (1.0 - keep_scallop) * (hpa - lo) - 0.2
+        dz = np.minimum(bottom - hp, 0.0)
+        v[pap] = v[pap] + np.outer(dz, up)
+    sel = own & (d <= band)
+    g, d = g[sel], d[sel]
+    if len(g) == 0:
+        mesh.vertices = v
+        return mesh, labels
+    tg, _, hzg = polar(v[g])
+    x = (tg + np.pi) / (2 * np.pi) * bins - 0.5
+    r_at = np.interp(x, xs, R, period=bins)
+    h_at = np.interp(x, xs, Hc, period=bins)
+    drop = depth + (1.0 - keep_scallop) * (h_at - lo)  # 各方位往根方延伸的总深度
+    s = drop * np.clip(d / band, 0.0, 1.0)
+    dirn = hzg / np.maximum(np.linalg.norm(hzg, axis=1, keepdims=True), 1e-9)
+    r_new = np.maximum(r_at - s * np.tan(np.radians(root_taper_deg)), 0.3 * r_at)
+    v[g] = axis + dirn * r_new[:, None] + np.outer(h_at - s, up)
+    mesh.vertices = v
+    labels[g] = fdi
+    return mesh, labels
+
+
 def simulate_preparation_v2(
     mesh: trimesh.Trimesh,
     labels: np.ndarray,
@@ -376,8 +487,12 @@ def simulate_preparation_v2(
     proximal_band: float = 0.3,
     normal_sigma: float = 1.0,
     flatten_sigma: float = 1.5,
+    retract: float = 0.0,
+    retract_keep_scallop: float = 1.0,
+    retract_papilla: float = 1.5,
+    return_labels: bool = False,
     **_ignored,
-) -> tuple[trimesh.Trimesh, np.ndarray]:
+):
     """第二版预备体模拟（12-04）：和真实预备体（CrownFusion 16、public-datasets 各牙位代型）对着看改的。
 
     第一版按半径缩放、高度按比例压低：咬合面的牙尖窝沟整套保留（只是变矮），俯视轮廓被半径上限收成圆形，
@@ -390,10 +505,15 @@ def simulate_preparation_v2(
     5. 线角圆钝：磨过的区域按 round_sigma mm 做位置高斯平均（颈缘一圈不动）；
     法向、拍平、圆钝都按距离（mm）高斯平均（_gsmooth），口扫三角形 ~0.1 mm、逐顶点法向噪声大，按邻接迭代抹不开；
     6. 邻面：离牙龈 proximal_band mm 以内渐变（口扫拍不到接触点以下的牙面），切开和邻牙之间被拉长的三角形。
-    返回 (网格, 真值颈缘线上的点)，顶点顺序、标签不变。"""
+    retract > 0：先排龈（retract_gingiva，龈下 retract mm），本牙标签会多出根面那一圈；要新标签用 return_labels=True。
+    返回 (网格, 真值颈缘线上的点[, 新标签])，顶点顺序不变。"""
     from .geometry import estimate_arch_frame
     from .margin.cervical import cervical_line
 
+    if retract > 0:
+        mesh, labels = retract_gingiva(mesh, labels, jaw, fdi, depth=retract, keep_scallop=retract_keep_scallop,
+                                       papilla=retract_papilla)
+    labels = np.asarray(labels)
     mesh = mesh.copy()
     up = estimate_arch_frame(mesh, labels, jaw).occlusal
     t = np.nonzero(labels == fdi)[0]
@@ -508,4 +628,6 @@ def simulate_preparation_v2(
     rim = e[(labels[e[:, 0]] == fdi) != (labels[e[:, 1]] == fdi)].ravel()
     rim = np.unique(rim[moved[rim]])
     truth = np.concatenate([outer, rim])
+    if return_labels:
+        return mesh, mesh.vertices[truth], labels
     return mesh, mesh.vertices[truth]
