@@ -54,12 +54,14 @@ export function useScene(host: RefObject<HTMLDivElement>): RefObject<SceneContex
     renderer.domElement.style.touchAction = "none";
     const controls = new ArcballControls(camera, renderer.domElement, null);
     controls.setGizmosVisible(false);
-    controls.enableAnimations = true;
-    controls.dampingFactor = 18;
-    controls.wMax = 18;
+    // 稳重、跟手的 CAD 手感：松手即停（不乱飞转）、增大虚拟球半径降低旋转灵敏度、缩放更细腻
+    controls.enableAnimations = false;
+    controls.radiusFactor = 1.45;
     controls.cursorZoom = true;
     controls.adjustNearFar = false;
-    controls.scaleFactor = 1.12;
+    controls.scaleFactor = 1.05;
+    controls.minDistance = 5;
+    controls.maxDistance = 400;
     ctx.current = { renderer, scene, camera, controls, content, overlays, light };
 
     const resize = () => {
