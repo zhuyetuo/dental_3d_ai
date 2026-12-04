@@ -1,7 +1,7 @@
 // 查看器和编辑器共用的 Three.js 场景、加载和叠加层。
 import { RefObject, useEffect, useRef } from "react";
 import * as THREE from "three";
-import { ArcballControls } from "three/examples/jsm/controls/ArcballControls.js";
+import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { OBJLoader } from "three/examples/jsm/loaders/OBJLoader.js";
 import { PLYLoader } from "three/examples/jsm/loaders/PLYLoader.js";
 import { STLLoader } from "three/examples/jsm/loaders/STLLoader.js";
@@ -10,7 +10,7 @@ export interface SceneContext {
   renderer: THREE.WebGLRenderer;
   scene: THREE.Scene;
   camera: THREE.PerspectiveCamera;
-  controls: ArcballControls;
+  controls: OrbitControls;
   /** 主模型放这里 */
   content: THREE.Group;
   /** 生成牙、牙颈线等叠加层放这里 */
@@ -47,21 +47,15 @@ export function useScene(host: RefObject<HTMLDivElement>): RefObject<SceneContex
     camera.add(headLight);
     scene.add(camera);
 
-    // 行业标准 ArcballControls（类似 exocad / 3Shape / MeshLab）：
-    // - 左键/单指：屏幕空间自由球面旋转，无极点锁死、无翻转、完全跟手
-    // - 右键/双指拖动：屏幕平面平移
-    // - 滚轮/双指捏合：朝向指针/捏合中心平滑缩放
     renderer.domElement.style.touchAction = "none";
-    const controls = new ArcballControls(camera, renderer.domElement, null);
-    controls.setGizmosVisible(false);
-    // 稳重、跟手的 CAD 手感：松手即停（不乱飞转）、增大虚拟球半径降低旋转灵敏度、缩放更细腻
-    controls.enableAnimations = false;
-    controls.radiusFactor = 1.45;
-    controls.cursorZoom = false;
-    controls.adjustNearFar = false;
-    controls.scaleFactor = 1.04;
-    controls.minDistance = 12;
-    controls.maxDistance = 180;
+    const makeControls = () => {
+      const c = new OrbitControls(camera, renderer.domElement);
+      c.enableDamping = true;
+      c.dampingFactor = 0.08;
+      c.screenSpacePanning = true;
+      return c;
+    };
+    const controls = makeControls();
     ctx.current = { renderer, scene, camera, controls, content, overlays, light };
 
     const resize = () => {
@@ -76,7 +70,7 @@ export function useScene(host: RefObject<HTMLDivElement>): RefObject<SceneContex
 
     let frame = 0;
     const loop = () => {
-      controls.update();
+      ctx.current?.controls.update();
       renderer.render(scene, camera);
       frame = requestAnimationFrame(loop);
     };
@@ -84,7 +78,7 @@ export function useScene(host: RefObject<HTMLDivElement>): RefObject<SceneContex
     return () => {
       cancelAnimationFrame(frame);
       observer.disconnect();
-      controls.dispose();
+      ctx.current?.controls.dispose();
       renderer.dispose();
       el.removeChild(renderer.domElement);
       ctx.current = null;
@@ -243,7 +237,6 @@ export function computeArchViewFrame(geometry: THREE.BufferGeometry, labels?: Ar
 /** 按包围球中心和半径对准相机（有解剖坐标系 frame 时自动统一到前上方 45° 咬合视角）。 */
 export function frameBounds(ctx: SceneContext, center: THREE.Vector3, radius: number, frame?: ViewFrame) {
   const r = Math.max(radius, 5);
-  (ctx.controls as unknown as { target: THREE.Vector3 }).target.copy(center);
   if (frame) {
     ctx.camera.up.copy(frame.up);
     ctx.camera.position
@@ -258,12 +251,19 @@ export function frameBounds(ctx: SceneContext, center: THREE.Vector3, radius: nu
     ctx.camera.up.set(0, 0, 1);
     ctx.camera.position.copy(center).add(new THREE.Vector3(0, -r * 1.6, r * 1.6));
   }
-  // 按当前模型尺寸（全颌 vs 局部单冠）动态锁定缩放上下限，既能贴近看颈缘/牙尖，又不会缩成小点或穿模
-  ctx.controls.minDistance = Math.max(r * 0.55, 8);
-  ctx.controls.maxDistance = Math.max(r * 4.0, 55);
-  ctx.camera.lookAt(center);
-  ctx.controls.update();
-  ctx.controls.saveState();
+  // OrbitControls 仅在构造时根据 camera.up 缓存旋转轴 _quat；改完 camera.up 后重建实例，确保左右/上下旋转轴完全贴合当前牙弓朝向
+  const prevEnabled = ctx.controls.enabled;
+  ctx.controls.dispose();
+  const next = new OrbitControls(ctx.camera, ctx.renderer.domElement);
+  next.enableDamping = true;
+  next.dampingFactor = 0.08;
+  next.screenSpacePanning = true;
+  next.enabled = prevEnabled;
+  next.minDistance = Math.max(r * 0.5, 8);
+  next.maxDistance = Math.max(r * 4.5, 60);
+  next.target.copy(center);
+  next.update();
+  ctx.controls = next;
 }
 
 /** 相机对准模型（有解剖坐标系 frame 时自动统一到前上方 45° 咬合视角）。 */
