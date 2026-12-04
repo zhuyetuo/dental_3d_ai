@@ -266,7 +266,7 @@ def cmpl(pos, nrm, gt, occl_w: float = 0.0):
 # ---------------------------------------------------------------- 训练
 def train(cache: list[Path], val: Path | None, out: Path, epochs: int, batch: int, lr: float, f0: int,
           refine_from: int, workers: int, init: Path | None, max_val: int, occl_w: float = 0.0, deep_sup: float = 0.0,
-          exclude: Path | None = None) -> None:
+          exclude: Path | None = None, teeth: str = "posterior") -> None:
     import torch
     import torch.nn.functional as F
 
@@ -332,7 +332,7 @@ def train(cache: list[Path], val: Path | None, out: Path, epochs: int, batch: in
         if vdl is not None:
             rec.update(validate(model, vdl, device))
         print(json.dumps(rec), flush=True)
-        state = {"state": model.state_dict(), "f0": f0, "multi_tooth": multi_tooth, "epoch": ep, "val": rec}
+        state = {"state": model.state_dict(), "f0": f0, "multi_tooth": multi_tooth, "teeth": teeth if multi_tooth else "16", "epoch": ep, "val": rec}
         torch.save(state, out.with_suffix(".last.pt"))
         score = rec.get("val_cd_l2", rec["cd"] or rec["bce"])
         if use_ref and score < best:
@@ -921,6 +921,7 @@ class VoxelRefinedGenerator:
     accepts_prep = True
     TEETH = (16, 26)
     POSTERIOR_TEETH = (14, 15, 16, 17, 24, 25, 26, 27, 34, 35, 36, 37, 44, 45, 46, 47)
+    ALL_TEETH = tuple(q * 10 + k for q in (1, 2, 3, 4) for k in range(1, 8))
 
     def __init__(self, base, shape, model_path, iters: int = 150, lap: float = 0.5, init: str = "shape"):
         self.base, self.shape, self.model_path = base, shape, Path(model_path)
@@ -933,6 +934,8 @@ class VoxelRefinedGenerator:
             ck = torch.load(self.model_path, map_location="cpu", weights_only=False)
             if ck.get("multi_tooth") or os.environ.get("VOXEL_MULTI_TOOTH", "0") == "1":
                 self._teeth = self.POSTERIOR_TEETH
+            if ck.get("teeth") == "all" and os.environ.get("VOXEL_ANTERIOR", "1") != "0":  # 训练里有前牙模拟数据
+                self._teeth = self.ALL_TEETH
         except Exception:
             pass
 
@@ -1096,6 +1099,7 @@ def main() -> None:
     t.add_argument("--occl-w", type=float, default=0.0, help="CMPL 里咬合面（牙冠上部）点的额外权重")
     t.add_argument("--deep-sup", type=float, default=0.0, help="多尺度监督的权重（0 = 不用）")
     t.add_argument("--exclude", type=Path, default=None, help="不参与训练的样本/病人清单")
+    t.add_argument("--teeth", default="posterior", choices=["posterior", "all"], help="all = 训练数据含前牙，推理时前牙也走体素模型")
     e = sub.add_parser("eval")
     e.add_argument("--data", type=Path, required=True); e.add_argument("--split", default="test")
     e.add_argument("--model", type=Path, required=True); e.add_argument("--out", type=Path, required=True)
@@ -1109,7 +1113,7 @@ def main() -> None:
         print("cached", build_cache(a.data, a.split, a.out, a.workers))
     elif a.cmd == "train":
         a.out.parent.mkdir(parents=True, exist_ok=True)
-        train(a.cache, a.val, a.out, a.epochs, a.batch_size, a.lr, a.f0, a.refine_from, a.workers, a.init, a.max_val, a.occl_w, a.deep_sup, a.exclude)
+        train(a.cache, a.val, a.out, a.epochs, a.batch_size, a.lr, a.f0, a.refine_from, a.workers, a.init, a.max_val, a.occl_w, a.deep_sup, a.exclude, a.teeth)
     elif a.shape_model:
         evaluate_mesh(a.data, a.split, a.model, a.shape_model, a.out, a.limit, a.iters, a.lap, a.trunc, a.free_rim)
     else:

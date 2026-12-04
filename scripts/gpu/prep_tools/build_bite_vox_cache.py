@@ -17,11 +17,15 @@ import trimesh
 from dental_ai.generation.learned import canonical_rotation
 from dental_ai.generation.sdf_crown import N_PREP, R_DATA, crop_center
 from dental_ai.geometry import estimate_arch_frame, tooth_mesh
-from dental_ai.synthetic import REAL_PREP_KW, REAL_PREP_KW_V2, retract_gingiva, simulate_preparation, simulate_preparation_v2
+from dental_ai.synthetic import REAL_PREP_KW, prep_kw_v2, retract_gingiva, simulate_preparation, simulate_preparation_v2
 
 N_CTX = 30000
 POSTERIOR_UPPER = [14, 15, 16, 17, 24, 25, 26, 27]
 POSTERIOR_LOWER = [34, 35, 36, 37, 44, 45, 46, 47]
+ANTERIOR_UPPER = [11, 12, 13, 21, 22, 23]
+ANTERIOR_LOWER = [31, 32, 33, 41, 42, 43]
+TEETH = {"posterior": (POSTERIOR_UPPER, POSTERIOR_LOWER), "anterior": (ANTERIOR_UPPER, ANTERIOR_LOWER),
+         "all": (ANTERIOR_UPPER + POSTERIOR_UPPER, ANTERIOR_LOWER + POSTERIOR_LOWER)}
 N_CROWN = 20000  # 20k 表面点+法线足够 128³ Poisson 符号重建，且磁盘体积省 3 倍
 
 
@@ -35,7 +39,7 @@ def _simulate(mesh, labels, jaw, fdi, sim):
     if sim == "old":
         prep_arch, _ = simulate_preparation(mesh, labels, jaw, fdi, **REAL_PREP_KW)
         return tooth_mesh(mesh, labels, fdi), prep_arch, labels
-    kw = dict(REAL_PREP_KW_V2)
+    kw = prep_kw_v2(fdi)  # 前牙 / 后牙各一组
     depth = kw.pop("retract", 0.0)
     m_r, l_r = retract_gingiva(mesh, labels, jaw, fdi, depth=depth)
     prep_arch, _, l_p = simulate_preparation_v2(m_r, l_r, jaw, fdi, return_labels=True, **kw)  # 补邻面会追加顶点
@@ -43,9 +47,10 @@ def _simulate(mesh, labels, jaw, fdi, sim):
 
 
 def _process_patient(args_tuple):
-    pid, mesh_dir, lbl_dir, out_dir, max_per_patient, sim = args_tuple
+    pid, mesh_dir, lbl_dir, out_dir, max_per_patient, sim, teeth = args_tuple
     saved = 0
-    for jaw, fdi_list in (("upper", POSTERIOR_UPPER), ("lower", POSTERIOR_LOWER)):
+    upper, lower = TEETH[teeth]
+    for jaw, fdi_list in (("upper", upper), ("lower", lower)):
         mp = mesh_dir / f"{pid}_{jaw}.npz"
         lp = lbl_dir / f"{pid}_{jaw}.npy"
         opp_jaw = "lower" if jaw == "upper" else "upper"
@@ -142,6 +147,7 @@ def main():
     p.add_argument("--per-jaw", type=int, default=3)
     p.add_argument("--workers", type=int, default=min(12, os.cpu_count() or 4))
     p.add_argument("--sim", choices=["old", "v2"], default="old")
+    p.add_argument("--teeth", choices=list(TEETH), default="posterior", help="前牙只能配 --sim v2")
     args = p.parse_args()
 
     pids = sorted({f.name.split("_")[0] for f in args.mesh_dir.glob("*_upper.npz")})[: args.max_patients]
@@ -152,7 +158,7 @@ def main():
     tr_dir.mkdir(parents=True, exist_ok=True)
     va_dir.mkdir(parents=True, exist_ok=True)
 
-    tasks = [(pid, args.mesh_dir, args.lbl_dir, va_dir if pid in val_pids else tr_dir, args.per_jaw, args.sim) for pid in pids]
+    tasks = [(pid, args.mesh_dir, args.lbl_dir, va_dir if pid in val_pids else tr_dir, args.per_jaw, args.sim, args.teeth) for pid in pids]
     t0 = time.time()
     total = 0
     with ProcessPoolExecutor(max_workers=args.workers) as ex:

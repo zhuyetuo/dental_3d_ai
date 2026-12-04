@@ -103,3 +103,25 @@ def test_gsmooth_constant_and_resolution_free():
     q = rng.uniform(-2, 2, (50, 3))
     out = _gsmooth(p, val, q, sigma=0.8)
     assert np.abs(out - q[:, 0] * 2.0).max() < 0.35
+
+
+def test_anterior_mode_keeps_height(arch):
+    """前牙模式：切端沿牙轴截短，不按“朝上的面算咬合面”整颗压低——比后牙做法高，且切端确实磨掉了。"""
+    mesh, labels = arch
+    up = _frame(mesh, labels)
+    t = labels == 41
+    top0 = (np.asarray(mesh.vertices)[t] @ up).max()
+    tops = {}
+    for ant in (False, True):
+        prep, truth = simulate_preparation_v2(mesh, labels, "lower", 41, anterior=ant, incisal=1.0, incisal_min_thick=0.0)
+        tops[ant] = (np.asarray(prep.vertices)[t] @ up).max()
+        assert len(truth) > 20
+    assert top0 - tops[True] > 0.9
+    assert tops[True] > tops[False]
+
+
+def test_prep_kw_v2_by_tooth():
+    from dental_ai.synthetic import REAL_PREP_KW_V2, prep_kw_v2
+
+    assert prep_kw_v2(11)["anterior"] is True and prep_kw_v2(43)["anterior"] is True
+    assert prep_kw_v2(16) == REAL_PREP_KW_V2 and "anterior" not in prep_kw_v2(45)

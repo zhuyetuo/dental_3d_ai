@@ -219,6 +219,19 @@ REAL_PREP_KW = dict(proximal_from="gum", proximal_band=0.3, occlusal=2.5, occlus
 REAL_PREP_KW_V2 = dict(occlusal=1.5, axial=1.0, taper_deg=16.0, round_sigma=0.0, flatten=0.7, scallop=0.35,
                        margin_above_gum=0.0, proximal_band=0.3, retract=0.75, fill_proximal=True)
 
+# 12-05 前牙：v2 把斜的舌面当咬合面、在水平面里平均高度，整颗切牙被拍成矮台（切牙高 2.2 mm，真实 5.3）；聚合角包络
+# 按颈缘线算高度、邻面底半径从唇舌侧插值，近远中又被收窄 2–3 mm。改成前牙模式（唇舌面沿法向内收、切端沿牙轴截短、
+# 包络从每个方位最低的牙面算起；切端按剩余厚度截——唇舌各磨 1 mm 后不到 0.8 mm 厚的那段整段截掉，不留薄刀刃），
+# 40 个病人切牙 309 / 尖牙 156 颗和公开真实代型比：形状 loss 2.04 → 1.28（切牙 高 4.47 / 真实 5.33，高宽比 0.76 / 0.81；
+# 尖牙 5.20 / 5.80，0.89 / 0.89；不按厚度截 loss 1.12，但切端是 1 mm 以下的薄片，不像真实预备体）。
+# 还差：切端偏平（顶部比例 0.17 vs 0.09）、颈缘起伏偏大（2.8 vs 1.6——scallop 再小颈缘一圈就收窄，两者此消彼长）。
+REAL_PREP_KW_V2_ANTERIOR = dict(REAL_PREP_KW_V2, anterior=True, incisal=1.0, incisal_min_thick=0.8, taper_deg=8.0, scallop=0.6)
+
+
+def prep_kw_v2(fdi: int) -> dict:
+    """按牙位取 v2 模拟参数：前牙（牙号 1–3）用 REAL_PREP_KW_V2_ANTERIOR，后牙用 REAL_PREP_KW_V2。"""
+    return dict(REAL_PREP_KW_V2_ANTERIOR if fdi % 10 <= 3 else REAL_PREP_KW_V2)
+
 
 def simulate_preparation(
     mesh: trimesh.Trimesh,
@@ -581,6 +594,9 @@ def simulate_preparation_v2(
     retract_papilla: float = 1.5,
     fill_proximal: bool = False,
     return_labels: bool = False,
+    anterior: bool | None = None,
+    incisal: float = 1.8,
+    incisal_min_thick: float = 1.0,
     **_ignored,
 ):
     """第二版预备体模拟（12-04）：和真实预备体（CrownFusion 16、public-datasets 各牙位代型）对着看改的。
@@ -596,6 +612,8 @@ def simulate_preparation_v2(
     法向、拍平、圆钝都按距离（mm）高斯平均（_gsmooth），口扫三角形 ~0.1 mm、逐顶点法向噪声大，按邻接迭代抹不开；
     6. 邻面：离牙龈 proximal_band mm 以内渐变（口扫拍不到接触点以下的牙面），切开和邻牙之间被拉长的三角形。
     retract > 0：先排龈（retract_gingiva，龈下 retract mm），本牙标签会多出根面那一圈；要新标签用 return_labels=True。
+    前牙（anterior=None 时按牙号 1–3 自动）：舌面是斜的、牙很薄，按“法向朝上算咬合面 + 水平面里平均高度”会把整颗牙
+    拍成一片矮台（12-04 实测切牙高 2.2 mm，真实 5.3）。前牙改成：唇舌面一律沿法向内收 axial，切端沿牙轴截短 incisal mm，不拍平。
     返回 (网格, 真值颈缘线上的点[, 新标签])，顶点顺序不变。"""
     from .geometry import estimate_arch_frame
     from .margin.cervical import cervical_line
@@ -648,8 +666,27 @@ def simulate_preparation_v2(
         vn = -vn
     vn = _gsmooth(p0, vn, p0, sigma=normal_sigma)  # 1 mm 量级抹平：内收 1–2 mm 时不打褶
     vn /= np.maximum(np.linalg.norm(vn, axis=1, keepdims=True), 1e-9)
-    wocc = _smoothstep(((vn @ up) - 0.25) / 0.5)
-    p = p0 - vn * (axial * (1 - wocc) + occlusal * wocc)[:, None]
+    if anterior is None:
+        anterior = fdi % 10 <= 3
+    if anterior:
+        wocc = np.zeros(len(idx))
+        p = p0 - vn * axial
+        h0 = (p0 - axis) @ up
+        cap = float(np.percentile(h0, 99.5)) - incisal
+        # 唇舌方向 = 牙面水平投影里最窄的主方向；从上往下找第一个“磨完还剩 incisal_min_thick”的高度
+        hz0 = horiz_of(p0)
+        ll = np.linalg.svd(hz0 - hz0.mean(0), full_matrices=False)[2][1]
+        need = 2 * axial + incisal_min_thick
+        for hh in np.arange(cap, float(h0.min()) + 1.0, -0.2):
+            sl = np.abs(h0 - hh) < 0.25
+            if sl.sum() >= 10 and float(np.ptp(hz0[sl] @ ll)) >= need:
+                cap = float(hh)
+                break
+        hp_a = (p - axis) @ up
+        p = p + np.outer(np.minimum(hp_a, cap) - hp_a, up)
+    else:
+        wocc = _smoothstep(((vn @ up) - 0.25) / 0.5)
+        p = p0 - vn * (axial * (1 - wocc) + occlusal * wocc)[:, None]
 
     n = len(idx)
 
@@ -674,7 +711,16 @@ def simulate_preparation_v2(
     bins = 72
     kb = np.floor((th_p + np.pi) / (2 * np.pi) * bins).astype(int) % bins
     base = np.full(bins, np.nan)
-    low = rel < 0.6
+    rel0 = np.zeros(bins)
+    if anterior:  # 每个方位从该方位最低点起算
+        rel0[:] = np.nan
+        for bb in range(bins):
+            s = kb == bb
+            if s.any():
+                rel0[bb] = max(float(rel[s].min()), 0.0)
+        ok0 = np.isfinite(rel0)
+        rel0 = np.interp(np.arange(bins), np.nonzero(ok0)[0], rel0[ok0], period=bins) if ok0.any() else np.zeros(bins)
+    low = rel < rel0[kb] + 0.6
     for bb in range(bins):
         s = low & (kb == bb)
         if s.any():
@@ -688,7 +734,8 @@ def simulate_preparation_v2(
     base = np.interp(np.arange(bins), np.nonzero(ok)[0], base[ok], period=bins)
     base = (np.roll(base, 1) + 2 * base + np.roll(base, -1)) / 4
     x = (th_p + np.pi) / (2 * np.pi) * bins - 0.5
-    allowed = np.interp(x, np.arange(bins), base, period=bins) - np.maximum(rel, 0) * np.tan(np.radians(taper_deg))
+    rel_t = rel - np.interp(x, np.arange(bins), rel0, period=bins)
+    allowed = np.interp(x, np.arange(bins), base, period=bins) - np.maximum(rel_t, 0) * np.tan(np.radians(taper_deg))
     r0 = np.linalg.norm(horiz_of(p0), axis=1)
     rn = np.clip(np.minimum(rr, allowed), 0.3 * r0, None)
     p = p + hz * ((rn / np.maximum(rr, 1e-9)) - 1)[:, None]
