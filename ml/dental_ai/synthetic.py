@@ -203,6 +203,13 @@ def simulate_closed_gap(mesh: trimesh.Trimesh, labels: np.ndarray, jaw: Jaw, tee
 REAL_PREP_KW = dict(proximal_from="gum", proximal_band=0.3, occlusal=2.5, occlusal_floor=0.35, margin_above_gum=0.0,
                     scallop=0.15, axial=0.8, taper_deg=2.0)
 
+# 12-03 复核：上面那组在 CF16 30 例上实测 咬合磨除 0.82（真实 1.75）、近远中中部 0.00（真实 1.59），旧注释不成立。
+# v2（平咬合台 + 轮廓随牙 + 聚合角包络）实测：occlusal 1.2→咬合磨除 1.42、1.6→1.87；axial 0.9→近远中 1.13 / 颊舌 1.17
+# （真实 1.59 / 1.24），插值取下面这组。仍缺的是高度：模拟 3.0 mm vs 真实 4.3 mm，真实颈缘平均在龈下约 2 mm，
+# 需要另做“排龈 / 龈下颈缘”模拟；切牙也还差（顶部比例 0.2 vs 0.09）。
+REAL_PREP_KW_V2 = dict(occlusal=1.5, axial=1.0, taper_deg=3.0, round_sigma=0.0, flatten=0.7, scallop=0.15,
+                       margin_above_gum=0.0, proximal_band=0.3)
+
 
 def simulate_preparation(
     mesh: trimesh.Trimesh,
@@ -253,7 +260,9 @@ def simulate_preparation(
     coef = np.linalg.lstsq(basis, h_c, rcond=None)[0]
 
     # 标签边界在邻面处一直升到接触点（高 3–4 mm），真实预备体的颈缘线只随牙龈起伏 1–2 mm：起伏幅度压到 40%
-    floor = float((basis @ coef).min())
+    # 拟合曲线的最低点不能低于实测牙颈线最低点：切牙牙颈线起伏 ~7 mm，4 阶拟合在唇侧会冲到牙面以下 0.5 mm 多，
+    # 颈缘线整圈落在牙外，下面找不到颈缘处的牙面（原来 Bite2Text 切牙 30/48 在这里报错、被悄悄跳过）
+    floor = max(float((basis @ coef).min()), float(h_c.min()))
 
     def margin_height(theta):
         b = np.concatenate([np.cos(np.outer(theta, k)), np.sin(np.outer(theta, k[1:]))], axis=1)
@@ -270,7 +279,10 @@ def simulate_preparation(
     # 颈缘线处（各方位）牙面的半径；轴壁从这里内收 axial，再按聚合角向上收拢。
     # 牙冠最凸处比颈部宽，只按比例内收会留下倒凹，真实预备体的轴壁不会有倒凹
     bins = 72
-    near = np.abs(h - hm) < 0.3
+    for win in (0.3, 0.6, 1.0, 1.5, 2.5):  # 颈缘附近一个牙面点都没有时逐步放宽（0.3 能找到的牙结果不变）
+        near = np.abs(h - hm) < win
+        if near.any():
+            break
     kb = np.floor((theta[near] + np.pi) / (2 * np.pi) * bins).astype(int) % bins
     rd = np.linalg.norm((v[t][near] - axis) - np.outer((v[t][near] - axis) @ up, up), axis=1)
     r_margin = np.full(bins, np.nan)
@@ -306,6 +318,189 @@ def simulate_preparation(
     # 邻面是磨过的区域贴着非本牙顶点的那一圈（刃状边缘）
     moved = np.zeros(len(v), dtype=bool)
     moved[idx] = True
+    e = mesh.edges_unique
+    cross = e[moved[e[:, 0]] != moved[e[:, 1]]]
+    ends = np.unique(cross.ravel())
+    outer = ends[~moved[ends] & (labels[ends] == fdi)]
+    rim = e[(labels[e[:, 0]] == fdi) != (labels[e[:, 1]] == fdi)].ravel()
+    rim = np.unique(rim[moved[rim]])
+    truth = np.concatenate([outer, rim])
+    return mesh, mesh.vertices[truth]
+
+
+def _smoothstep(x):
+    x = np.clip(x, 0.0, 1.0)
+    return x * x * (3 - 2 * x)
+
+
+def _gsmooth(src: np.ndarray, val: np.ndarray, query: np.ndarray, sigma: float, cell: float = 0.3) -> np.ndarray:
+    """按距离（mm）做高斯平均，和网格疏密无关：src 先按 cell 体素格合并（每格取均值），再在 2.5σ 内加权。
+    口扫三角形边长 ~0.1 mm，逐顶点法向噪声大，按邻接迭代平滑要几百次才抹得开 1–2 mm。"""
+    key = np.floor(src / cell).astype(np.int64)
+    _, inv, cnt = np.unique(key, axis=0, return_inverse=True, return_counts=True)
+    inv = inv.ravel()
+    m = len(cnt)
+    rep = np.zeros((m, 3))
+    np.add.at(rep, inv, src)
+    rep /= cnt[:, None]
+    val2 = val.reshape(len(val), -1)
+    rv = np.zeros((m, val2.shape[1]))
+    np.add.at(rv, inv, val2)
+    rv /= cnt[:, None]
+    D = cKDTree(query).sparse_distance_matrix(cKDTree(rep), 2.5 * sigma, output_type="coo_matrix")
+    wq = np.exp(-(D.data ** 2) / (2 * sigma * sigma)) * cnt[D.col]
+    num = np.zeros((len(query), val2.shape[1]))
+    np.add.at(num, D.row, wq[:, None] * rv[D.col])
+    den = np.bincount(D.row, weights=wq, minlength=len(query))
+    out = num / np.maximum(den, 1e-12)[:, None]
+    # 2.5σ 内没有点的（不会发生在本牙上）保持原值
+    miss = den <= 1e-12
+    if miss.any():
+        nn = cKDTree(rep).query(query[miss])[1]
+        out[miss] = rv[nn]
+    return out.reshape((len(query),) + val.shape[1:])
+
+
+def simulate_preparation_v2(
+    mesh: trimesh.Trimesh,
+    labels: np.ndarray,
+    jaw: Jaw,
+    fdi: int,
+    margin_above_gum: float = 0.0,
+    scallop: float = 0.15,
+    axial: float = 1.0,
+    occlusal: float = 1.8,
+    taper_deg: float = 6.0,
+    flatten: float = 0.7,
+    round_sigma: float = 0.5,
+    proximal_band: float = 0.3,
+    normal_sigma: float = 1.0,
+    flatten_sigma: float = 1.5,
+    **_ignored,
+) -> tuple[trimesh.Trimesh, np.ndarray]:
+    """第二版预备体模拟（12-04）：和真实预备体（CrownFusion 16、public-datasets 各牙位代型）对着看改的。
+
+    第一版按半径缩放、高度按比例压低：咬合面的牙尖窝沟整套保留（只是变矮），俯视轮廓被半径上限收成圆形，
+    邻面几乎没磨（16 号近远中中部磨除 0 mm，真实 1.6 mm），咬合面实际只磨了 0.8 mm（真实 1.75 mm）。真实预备体是
+    “平坦的咬合台 + 沿牙自身轮廓内收、向上收拢的直轴壁 + 圆钝的线角”。这一版：
+    1. 颈缘线和第一版一样（牙颈线低通 + scallop 压起伏 + margin_above_gum）；
+    2. 颈缘线以上的牙面沿各自法向内收：轴面 axial、咬合面 occlusal（按法向和咬合方向的夹角过渡）——轮廓跟着牙形走；
+    3. 咬合面高度做图拉普拉斯平滑，按 flatten 比例拍平窝沟（真实预备体咬合面只剩大致的颊舌斜面）；
+    4. 去倒凹 + 聚合角：每个方位上，各高度的半径不超过“颈缘处内收后的半径 − 高度 × tan(taper)”——轴壁从肩台直着往上收；
+    5. 线角圆钝：磨过的区域按 round_sigma mm 做位置高斯平均（颈缘一圈不动）；
+    法向、拍平、圆钝都按距离（mm）高斯平均（_gsmooth），口扫三角形 ~0.1 mm、逐顶点法向噪声大，按邻接迭代抹不开；
+    6. 邻面：离牙龈 proximal_band mm 以内渐变（口扫拍不到接触点以下的牙面），切开和邻牙之间被拉长的三角形。
+    返回 (网格, 真值颈缘线上的点)，顶点顺序、标签不变。"""
+    from .geometry import estimate_arch_frame
+    from .margin.cervical import cervical_line
+
+    mesh = mesh.copy()
+    up = estimate_arch_frame(mesh, labels, jaw).occlusal
+    t = np.nonzero(labels == fdi)[0]
+    v = np.asarray(mesh.vertices).copy()
+    axis = v[t].mean(axis=0)
+    u = np.cross(up, [1.0, 0.0, 0.0])
+    u = u / np.linalg.norm(u)
+    w = np.cross(up, u)
+
+    def polar(p):
+        d = p - axis
+        return np.arctan2(d @ w, d @ u), d @ up
+
+    def horiz_of(p):
+        d = p - axis
+        return d - np.outer(d @ up, up)
+
+    theta_c, h_c = polar(cervical_line(mesh, labels, fdi, smooth_iters=0))
+    k = np.arange(5)
+
+    def basis(th):
+        return np.concatenate([np.cos(np.outer(th, k)), np.sin(np.outer(th, k[1:]))], axis=1)
+
+    coef = np.linalg.lstsq(basis(theta_c), h_c, rcond=None)[0]
+    floor = max(float((basis(theta_c) @ coef).min()), float(h_c.min()))
+
+    def margin_height(th):
+        return floor + scallop * (basis(th) @ coef - floor) + margin_above_gum
+
+    theta, h = polar(v[t])
+    hm_t = margin_height(theta)
+    above = h > hm_t
+    idx = t[above]
+    if len(idx) < 30:
+        raise ValueError(f"{fdi}: 颈缘线以上牙面太少")
+    hm = hm_t[above]
+    p0 = v[idx]
+
+    # 2. 沿法向内收
+    vn = np.asarray(mesh.vertex_normals)[idx]
+    if np.mean(np.einsum("ij,ij->i", horiz_of(p0), vn)) < 0:  # 法向统一朝外
+        vn = -vn
+    vn = _gsmooth(p0, vn, p0, sigma=normal_sigma)  # 1 mm 量级抹平：内收 1–2 mm 时不打褶
+    vn /= np.maximum(np.linalg.norm(vn, axis=1, keepdims=True), 1e-9)
+    wocc = _smoothstep(((vn @ up) - 0.25) / 0.5)
+    p = p0 - vn * (axial * (1 - wocc) + occlusal * wocc)[:, None]
+
+    n = len(idx)
+
+    # 3. 咬合面拍平：只平滑高度（在水平面上按距离做高斯平均，只用朝咬合面的点）
+    hp = (p - axis) @ up
+    hz2 = horiz_of(p)
+    occ = wocc > 0.3
+    if occ.sum() > 10:
+        hs = _gsmooth(hz2[occ], hp[occ], hz2, sigma=flatten_sigma)
+    else:
+        hs = hp
+    hn = hp + flatten * wocc * (hs - hp)
+    th_p, _ = polar(p)
+    hn = np.maximum(hn, margin_height(th_p) + 0.3)  # 不磨到颈缘线以下
+    p = p + np.outer(hn - hp, up)
+
+    # 4. 去倒凹 + 聚合角
+    th_p, hh = polar(p)
+    rel = hh - margin_height(th_p)
+    hz = horiz_of(p)
+    rr = np.linalg.norm(hz, axis=1)
+    bins = 72
+    kb = np.floor((th_p + np.pi) / (2 * np.pi) * bins).astype(int) % bins
+    base = np.full(bins, np.nan)
+    low = rel < 0.6
+    for bb in range(bins):
+        s = low & (kb == bb)
+        if s.any():
+            base[bb] = rr[s].max()
+    ok = np.isfinite(base)
+    if ok.sum() < 3:  # 颈缘附近一圈都没有点（极少）：用整颗牙的最大半径
+        for bb in range(bins):
+            s = kb == bb
+            base[bb] = rr[s].max() if s.any() else np.nan
+        ok = np.isfinite(base)
+    base = np.interp(np.arange(bins), np.nonzero(ok)[0], base[ok], period=bins)
+    base = (np.roll(base, 1) + 2 * base + np.roll(base, -1)) / 4
+    x = (th_p + np.pi) / (2 * np.pi) * bins - 0.5
+    allowed = np.interp(x, np.arange(bins), base, period=bins) - np.maximum(rel, 0) * np.tan(np.radians(taper_deg))
+    r0 = np.linalg.norm(horiz_of(p0), axis=1)
+    rn = np.clip(np.minimum(rr, allowed), 0.3 * r0, None)
+    p = p + hz * ((rn / np.maximum(rr, 1e-9)) - 1)[:, None]
+
+    # 5. 线角圆钝：位置按距离高斯平均（凸角被磨圆，平面不变），颈缘旁 0.6 mm 内渐变到不动
+    if round_sigma > 0:
+        ps = _gsmooth(p, p, p, sigma=round_sigma)
+        wr = _smoothstep((rel - 0.1) / 0.5)
+        p = p + wr[:, None] * (ps - p)
+
+    # 6. 邻面：离牙龈近的渐变
+    gum = np.nonzero(labels == 0)[0]
+    wgt = _smoothstep(cKDTree(v[gum]).query(p0)[0] / max(proximal_band, 1e-3)) if len(gum) else np.ones(n)
+    v[idx] = p0 + wgt[:, None] * (p - p0)
+    mesh.vertices = v
+    fl = labels[mesh.faces]
+    mv = np.zeros(len(v), dtype=bool)
+    mv[idx] = True
+    bridge = (fl == fdi).any(1) & ((fl != fdi) & (fl != 0)).any(1) & mv[mesh.faces].any(1)
+    mesh.update_faces(~bridge)
+
+    moved = mv
     e = mesh.edges_unique
     cross = e[moved[e[:, 0]] != moved[e[:, 1]]]
     ends = np.unique(cross.ravel())
