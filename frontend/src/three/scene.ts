@@ -57,11 +57,11 @@ export function useScene(host: RefObject<HTMLDivElement>): RefObject<SceneContex
     // 稳重、跟手的 CAD 手感：松手即停（不乱飞转）、增大虚拟球半径降低旋转灵敏度、缩放更细腻
     controls.enableAnimations = false;
     controls.radiusFactor = 1.45;
-    controls.cursorZoom = true;
+    controls.cursorZoom = false;
     controls.adjustNearFar = false;
-    controls.scaleFactor = 1.05;
-    controls.minDistance = 5;
-    controls.maxDistance = 400;
+    controls.scaleFactor = 1.04;
+    controls.minDistance = 12;
+    controls.maxDistance = 180;
     ctx.current = { renderer, scene, camera, controls, content, overlays, light };
 
     const resize = () => {
@@ -258,6 +258,9 @@ export function frameBounds(ctx: SceneContext, center: THREE.Vector3, radius: nu
     ctx.camera.up.set(0, 0, 1);
     ctx.camera.position.copy(center).add(new THREE.Vector3(0, -r * 1.6, r * 1.6));
   }
+  // 按当前模型尺寸（全颌 vs 局部单冠）动态锁定缩放上下限，既能贴近看颈缘/牙尖，又不会缩成小点或穿模
+  ctx.controls.minDistance = Math.max(r * 0.55, 8);
+  ctx.controls.maxDistance = Math.max(r * 4.0, 55);
   ctx.camera.lookAt(center);
   ctx.controls.update();
   ctx.controls.saveState();
