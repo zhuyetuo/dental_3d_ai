@@ -1,7 +1,7 @@
 // 查看器和编辑器共用的 Three.js 场景、加载和叠加层。
 import { RefObject, useEffect, useRef } from "react";
 import * as THREE from "three";
-import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
+import { ArcballControls } from "three/examples/jsm/controls/ArcballControls.js";
 import { OBJLoader } from "three/examples/jsm/loaders/OBJLoader.js";
 import { PLYLoader } from "three/examples/jsm/loaders/PLYLoader.js";
 import { STLLoader } from "three/examples/jsm/loaders/STLLoader.js";
@@ -10,7 +10,7 @@ export interface SceneContext {
   renderer: THREE.WebGLRenderer;
   scene: THREE.Scene;
   camera: THREE.PerspectiveCamera;
-  controls: OrbitControls;
+  controls: ArcballControls;
   /** 主模型放这里 */
   content: THREE.Group;
   /** 生成牙、牙颈线等叠加层放这里 */
@@ -41,7 +41,25 @@ export function useScene(host: RefObject<HTMLDivElement>): RefObject<SceneContex
     const camera = new THREE.PerspectiveCamera(40, 1, 0.1, 2000);
     camera.up.set(0, 0, 1);
     camera.position.set(0, -80, 80);
-    const controls = new OrbitControls(camera, renderer.domElement);
+    // 随相机移动的补光灯（行业口腔 CAD 标配：翻到牙冠组织面/底面时依然清晰照亮）
+    const headLight = new THREE.DirectionalLight(0xffffff, 0.85);
+    headLight.position.set(0, 0, 1);
+    camera.add(headLight);
+    scene.add(camera);
+
+    // 行业标准 ArcballControls（类似 exocad / 3Shape / MeshLab）：
+    // - 左键/单指：屏幕空间自由球面旋转，无极点锁死、无翻转、完全跟手
+    // - 右键/双指拖动：屏幕平面平移
+    // - 滚轮/双指捏合：朝向指针/捏合中心平滑缩放
+    renderer.domElement.style.touchAction = "none";
+    const controls = new ArcballControls(camera, renderer.domElement, null);
+    controls.setGizmosVisible(false);
+    controls.enableAnimations = true;
+    controls.dampingFactor = 18;
+    controls.wMax = 18;
+    controls.cursorZoom = true;
+    controls.adjustNearFar = false;
+    controls.scaleFactor = 1.12;
     ctx.current = { renderer, scene, camera, controls, content, overlays, light };
 
     const resize = () => {
@@ -238,7 +256,9 @@ export function frameBounds(ctx: SceneContext, center: THREE.Vector3, radius: nu
     ctx.camera.up.set(0, 0, 1);
     ctx.camera.position.copy(center).add(new THREE.Vector3(0, -r * 1.6, r * 1.6));
   }
+  ctx.camera.lookAt(center);
   ctx.controls.update();
+  ctx.controls.saveState();
 }
 
 /** 相机对准模型（有解剖坐标系 frame 时自动统一到前上方 45° 咬合视角）。 */

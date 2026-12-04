@@ -15,7 +15,7 @@ body {
 }
 .layout { display: flex; height: 100%; }
 main { flex: 1; min-width: 0; background: radial-gradient(120% 90% at 50% 35%, #15233c 0%, #0a1222 55%, #060b16 100%); }
-.viewer { width: 100%; height: 100%; }
+.viewer { width: 100%; height: 100%; touch-action: none; user-select: none; -webkit-user-select: none; }
 
 /* ---------- 左侧面板 ---------- */
 aside {
@@ -252,3 +252,39 @@ details.fold form::before { content: none; }
 details.adv { margin: 4px 0 12px; border-top: 1px solid var(--line-soft); padding-top: 8px; }
 details.adv > summary { cursor: pointer; font-size: 12px; color: var(--muted); user-select: none; margin-bottom: 8px; }
 details.adv > summary:hover { color: var(--fg); }
+
+/* ---------- 可收缩侧边栏（适配 iPad 与桌面全屏 3D 查看） ---------- */
+.layout.collapsed aside { display: none; }
+.sidebar-collapse-btn {
+  flex-shrink: 0;
+  padding: 5px 10px;
+  font-size: 12px;
+  font-weight: 500;
+  border-radius: 7px;
+  border: 1px solid var(--line);
+  background: var(--raised);
+  color: var(--muted);
+  cursor: pointer;
+}
+.sidebar-collapse-btn:hover { color: var(--fg); border-color: var(--accent); }
+.sidebar-expand-btn {
+  position: absolute;
+  top: 12px;
+  left: 12px;
+  z-index: 30;
+  padding: 8px 14px;
+  font-size: 13px;
+  font-weight: 600;
+  border-radius: 9px;
+  border: 1px solid rgba(34, 199, 214, 0.45);
+  background: rgba(15, 25, 44, 0.9);
+  backdrop-filter: blur(8px);
+  color: var(--fg);
+  cursor: pointer;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.35);
+}
+.sidebar-expand-btn:hover { border-color: var(--accent); background: #162848; }
+@media (max-width: 1024px) {
+  aside { width: 320px; }
+  .flyout { left: 320px; }
+}

@@ -51,6 +51,7 @@ export function App() {
   const [splineGpu, setSplineGpu] = useState<SplinesegStatus | null>(null);
   const [releasingGpu, setReleasingGpu] = useState(false);
   const [showTriSlice, setShowTriSlice] = useState(false);
+  const [sidebarOpen, setSidebarOpen] = useState(() => (typeof window !== "undefined" ? window.innerWidth > 900 : true));
   /** 第 2 步里勾选的、要生成的缺失牙 */
   const [pick, setPick] = useState<Set<number>>(new Set());
   /** 正在提交“生成 / 重新分割”：按钮立刻给反馈，网络慢时也不会重复点 */
@@ -292,11 +293,24 @@ export function App() {
   const report = current?.report;
   const running = current ? ["queued", "running"].includes(current.status) : false;
   return (
-    <div className="layout">
+    <div className={`layout${sidebarOpen ? "" : " collapsed"}`}>
       <aside>
-        <h1>
-          Dental <b>3D</b> AI
-          <small>口扫 → 分割 → 缺牙检测 → 牙冠设计</small>
+        <h1 style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 8 }}>
+          <span>
+            Dental <b>3D</b> AI
+            <small>口扫 → 分割 → 缺牙检测 → 牙冠设计</small>
+          </span>
+          <button
+            type="button"
+            className="sidebar-collapse-btn"
+            onClick={() => {
+              setSidebarOpen(false);
+              setOpenGroup(null);
+            }}
+            title="收起左侧栏，全屏查看 3D 模型"
+          >
+            收起 ◀
+          </button>
         </h1>
         {splineGpu?.available && (
           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, margin: "0 0 10px" }}>
@@ -762,6 +776,16 @@ export function App() {
           );
         })()}
       <main>
+        {!sidebarOpen && (
+          <button
+            type="button"
+            className="sidebar-expand-btn"
+            onClick={() => setSidebarOpen(true)}
+            title="展开左侧病例与控制栏"
+          >
+            ☰ 菜单
+          </button>
+        )}
         {current?.status === "done" ? (
           <LabelEditor
             key={current.id}
