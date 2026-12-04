@@ -588,13 +588,22 @@ def marching_tetrahedra_gpu(phi, origin: np.ndarray, h: float, device: str = "cu
     return trimesh.Trimesh(verts, inv.view(-1, 3).cpu().numpy(), process=False)
 
 
-def _taubin(mesh: trimesh.Trimesh, iters: int = 4, fixed: np.ndarray | None = None, lam: float = 0.5, mu: float = -0.53) -> None:
-    """原地 Taubin 平滑（不缩体积；fixed 的顶点不动）。"""
+def _taubin(
+    mesh: trimesh.Trimesh,
+    iters: int = 4,
+    fixed: np.ndarray | None = None,
+    lam: float = 0.5,
+    mu: float = -0.53,
+    weights: np.ndarray | None = None,
+) -> None:
+    """原地 Taubin 平滑（不缩体积；fixed 的顶点不动；weights 可逐顶点缩放平滑强度以保护咬合尖峰）。"""
     v = np.asarray(mesh.vertices, float).copy()
     e = mesh.edges_unique
     nv = len(v)
     deg = np.maximum(np.bincount(e.ravel(), minlength=nv), 1).astype(float)[:, None]
-    w = (~fixed)[:, None].astype(float) if fixed is not None else 1.0
+    w = (~fixed)[:, None].astype(float) if fixed is not None else np.ones((nv, 1), dtype=float)
+    if weights is not None:
+        w = w * np.asarray(weights, dtype=float).reshape(-1, 1)
     for _ in range(iters):
         for s in (lam, mu):
             acc = np.empty_like(v)
@@ -1442,7 +1451,18 @@ def rebuild_volume(
                     eul, nf = None, None
                     if len(cand.faces) >= 20:
                         if taubin_iters > 0:
-                            _taubin(cand, iters=taubin_iters)
+                            occl_w = float(os.environ.get("REBUILD_OCCL_PROTECT", "0.25"))
+                            if occl_w < 0.999 and len(cand.vertices):
+                                vc = np.asarray(cand.vertices, float)
+                                vn = np.asarray(cand.vertex_normals, float)
+                                z_top = float(np.percentile(vc[:, 2], 99))
+                                # 顶部 2.2 mm 且法向朝上（咬合面牙尖与窝沟区）降低 Taubin 平滑强度，防止尖峰被磨矮
+                                z_fac = np.clip((vc[:, 2] - (z_top - 2.6)) / 0.8, 0.0, 1.0)
+                                n_fac = np.clip((vn[:, 2] - 0.25) / 0.35, 0.0, 1.0)
+                                tw = 1.0 - (1.0 - occl_w) * (z_fac * n_fac)
+                                _taubin(cand, iters=taubin_iters, weights=tw)
+                            else:
+                                _taubin(cand, iters=taubin_iters)
                         tt = _tick(tp, "taubin", tt)
                         _local_laplacian_folds(cand, np.ones(len(cand.vertices), bool), rounds=10, ring=2, iters=4)
                         tt = _tick(tp, "unfold", tt)
