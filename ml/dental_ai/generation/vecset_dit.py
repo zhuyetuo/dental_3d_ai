@@ -229,8 +229,11 @@ def train_vae(cache: list[Path], out: Path, epochs: int = 12, batch_size: int = 
     import torch.nn.functional as F
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if device.type == "cuda":
+        torch.backends.cudnn.benchmark = True
+        torch.set_float32_matmul_precision("high")
     files = _filter_files(cache, exclude)
-    dl = torch.utils.data.DataLoader(_VecSetDS(files, True), batch_size=batch_size, shuffle=True, num_workers=4, drop_last=True)
+    dl = torch.utils.data.DataLoader(_VecSetDS(files, True), batch_size=batch_size, shuffle=True, num_workers=4, drop_last=True, pin_memory=(device.type == "cuda"))
     model = build_vecset_vae().to(device)
     opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -240,8 +243,8 @@ def train_vae(cache: list[Path], out: Path, epochs: int = 12, batch_size: int = 
         model.train()
         tot = 0.0
         for b in dl:
-            pts = b["surf_pts"].to(device)
-            nrm = b["surf_nrm"].to(device)
+            pts = b["surf_pts"].to(device, non_blocking=(device.type == "cuda"))
+            nrm = b["surf_nrm"].to(device, non_blocking=(device.type == "cuda"))
             # 近表面查询点（沿法向 ±0.05..2.0 mm 扰动）+ 均匀空间采样，直接监督连续 SDF 零等值面
             B, M, _ = pts.shape
             n_q = 2048
@@ -271,8 +274,11 @@ def train_dit(cache: list[Path], vae_ckpt: Path, out: Path, epochs: int = 20, ba
     import torch.nn.functional as F
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if device.type == "cuda":
+        torch.backends.cudnn.benchmark = True
+        torch.set_float32_matmul_precision("high")
     files = _filter_files(cache, exclude)
-    dl = torch.utils.data.DataLoader(_VecSetDS(files, True), batch_size=batch_size, shuffle=True, num_workers=4, drop_last=True)
+    dl = torch.utils.data.DataLoader(_VecSetDS(files, True), batch_size=batch_size, shuffle=True, num_workers=4, drop_last=True, pin_memory=(device.type == "cuda"))
     vae = build_vecset_vae().to(device)
     vae.load_state_dict(torch.load(vae_ckpt, map_location=device, weights_only=False)["state"])
     vae.eval()
@@ -288,11 +294,11 @@ def train_dit(cache: list[Path], vae_ckpt: Path, out: Path, epochs: int = 20, ba
         dit.train()
         tot = 0.0
         for b in dl:
-            pts = b["surf_pts"].to(device)
-            nrm = b["surf_nrm"].to(device)
-            ctx_pts = b["ctx_pts"].to(device)
-            ctx_type = b["ctx_type"].to(device)
-            fdi_cls = b["fdi_cls"].to(device)
+            pts = b["surf_pts"].to(device, non_blocking=(device.type == "cuda"))
+            nrm = b["surf_nrm"].to(device, non_blocking=(device.type == "cuda"))
+            ctx_pts = b["ctx_pts"].to(device, non_blocking=(device.type == "cuda"))
+            ctx_type = b["ctx_type"].to(device, non_blocking=(device.type == "cuda"))
+            fdi_cls = b["fdi_cls"].to(device, non_blocking=(device.type == "cuda"))
             with torch.no_grad():
                 z1, _ = vae.encode(pts, nrm)
             z0 = torch.randn_like(z1)

@@ -83,8 +83,8 @@ def make_edt_inputs(batch: dict, device, grid: int = GRID):
     import torch
 
     vox = (2.0 * HALF) / grid
-    prep = batch["prep"].to(device)
-    ctx = batch["ctx"].to(device)
+    prep = batch["prep"].to(device, non_blocking=(device.type == "cuda"))
+    ctx = batch["ctx"].to(device, non_blocking=(device.type == "cuda"))
     B = prep.shape[0]
     xs = []
     for b in range(B):
@@ -245,6 +245,9 @@ def train(
     import torch.nn.functional as F
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if device.type == "cuda":
+        torch.backends.cudnn.benchmark = True
+        torch.set_float32_matmul_precision("high")
     files = sorted(f for c in cache for f in c.glob("*.npz"))
     if exclude is not None and exclude.exists():
         ex = set(exclude.read_text(encoding="utf-8").split())
@@ -253,7 +256,7 @@ def train(
         print(json.dumps({"excluded": n0 - len(files)}), flush=True)
     vfiles = sorted(val.glob("*.npz"))[:max_val] if val else []
 
-    dl = torch.utils.data.DataLoader(VoxV2Dataset(files, True), batch_size=batch_size, shuffle=True, num_workers=workers, drop_last=True, pin_memory=True)
+    dl = torch.utils.data.DataLoader(VoxV2Dataset(files, True), batch_size=batch_size, shuffle=True, num_workers=workers, drop_last=True, pin_memory=(device.type == "cuda"))
     vdl = torch.utils.data.DataLoader(VoxV2Dataset(vfiles, False), batch_size=batch_size, num_workers=workers) if vfiles else None
     model = build_v2_model(f0=f0).to(device)
     opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
@@ -272,7 +275,7 @@ def train(
             with torch.no_grad():
                 x = make_edt_inputs(bt, device)
                 occ, tn = make_targets(bt, device)
-            fdi_cls = bt["fdi_cls"].to(device)
+            fdi_cls = bt["fdi_cls"].to(device, non_blocking=(device.type == "cuda"))
             with torch.autocast(device.type, dtype=torch.bfloat16, enabled=device.type == "cuda"):
                 logit, feat = model(x, fdi_cls)
             logit = logit.float()
@@ -281,7 +284,7 @@ def train(
             nrm = ((logit[:, 1:4] - tn) ** 2).sum(1)[m].mean()
             loss = bce + nrm
             if ep >= 2:
-                gt = bt["gt"].to(device)
+                gt = bt["gt"].to(device, non_blocking=(device.type == "cuda"))
                 ref = model.refine_points(feat, logit, surface_voxels(logit.detach(), 12000))
                 cl, pn, cdm = zip(*[cmpl(p, n, gt[b], occl_w) for b, (p, n) in enumerate(ref)])
                 loss = loss + 10.0 * torch.stack(cl).mean() + 0.1 * torch.stack(pn).mean()
@@ -302,8 +305,8 @@ def train(
             with torch.no_grad():
                 for bt in vdl:
                     x = make_edt_inputs(bt, device)
-                    fdi_cls = bt["fdi_cls"].to(device)
-                    gt = bt["gt"].to(device)
+                    fdi_cls = bt["fdi_cls"].to(device, non_blocking=(device.type == "cuda"))
+                    gt = bt["gt"].to(device, non_blocking=(device.type == "cuda"))
                     with torch.autocast(device.type, dtype=torch.bfloat16, enabled=device.type == "cuda"):
                         logit, feat = model(x, fdi_cls)
                     ref = model.refine_points(feat, logit.float(), surface_voxels(logit.float(), 12000))

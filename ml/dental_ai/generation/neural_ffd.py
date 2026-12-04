@@ -144,11 +144,14 @@ def train(cache: list[Path], out: Path, epochs: int = 15, batch_size: int = 8, l
     import torch
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if device.type == "cuda":
+        torch.backends.cudnn.benchmark = True
+        torch.set_float32_matmul_precision("high")
     files = _filter_files(cache, exclude)
-    dl = torch.utils.data.DataLoader(_VecSetDS(files, True, n_surf=2048, n_ctx=2048), batch_size=batch_size, shuffle=True, num_workers=4, drop_last=True)
+    dl = torch.utils.data.DataLoader(_VecSetDS(files, True, n_surf=2048, n_ctx=2048), batch_size=batch_size, shuffle=True, num_workers=4, drop_last=True, pin_memory=(device.type == "cuda"))
     model = build_neural_ffd().to(device)
     opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
-    tmpl = torch.from_numpy(_default_sphere_template(1024)).to(device)
+    tmpl = torch.from_numpy(_default_sphere_template(1024)).to(device, non_blocking=(device.type == "cuda"))
     out.parent.mkdir(parents=True, exist_ok=True)
     print(json.dumps({"branch": "C_neural_ffd", "train": len(files), "params_M": round(sum(p.numel() for p in model.parameters()) / 1e6, 2)}), flush=True)
     t0 = time.time()
@@ -156,10 +159,10 @@ def train(cache: list[Path], out: Path, epochs: int = 15, batch_size: int = 8, l
         model.train()
         agg = {"cd": 0.0, "sm": 0.0, "occ": 0.0}
         for b in dl:
-            gt = b["surf_pts"].to(device)
-            ctx_pts = b["ctx_pts"].to(device)
-            ctx_type = b["ctx_type"].to(device)
-            fdi_cls = b["fdi_cls"].to(device)
+            gt = b["surf_pts"].to(device, non_blocking=(device.type == "cuda"))
+            ctx_pts = b["ctx_pts"].to(device, non_blocking=(device.type == "cuda"))
+            ctx_type = b["ctx_type"].to(device, non_blocking=(device.type == "cuda"))
+            fdi_cls = b["fdi_cls"].to(device, non_blocking=(device.type == "cuda"))
             tv = tmpl.unsqueeze(0).expand(gt.shape[0], -1, -1)
             with torch.autocast(device.type, dtype=torch.bfloat16, enabled=device.type == "cuda"):
                 v_out, ctrl, fine = model(tv, ctx_pts, ctx_type, fdi_cls)
