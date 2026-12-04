@@ -859,7 +859,7 @@ def generate_prep_crown(
     nfold("平滑1")
     occlusion: dict = {}
     if antagonist is not None:
-        occlusion, occlusion_warnings = adjust_occlusion(outer, antagonist, np.asarray(up, dtype=float), prefs.occlusion_distance, far)
+        occlusion, occlusion_warnings = adjust_occlusion(outer, antagonist, np.asarray(up, dtype=float), prefs.prep_occlusion_distance, far)
         warnings += [f"{fdi} {w}" for w in occlusion_warnings]
     # 邻接不做平滑：前磨牙邻面颈缘线高，接触点就在分界上方 1–2 mm，平滑会把推力抹掉（评分卡上邻接间隙变成 +0.2 mm）
     nfold("咬合1")
@@ -888,7 +888,7 @@ def generate_prep_crown(
         contacts, contact_warnings = adjust_contacts(outer, neighbors, prefs.contacts_distance, far, ramp=contact_ramp, iterations=24)
         nfold("邻接3")
     if antagonist is not None:  # 邻接、补厚度都可能又顶到对颌：最后再磨一遍（只磨不抬），和缺失牙流程一样
-        again, _ = adjust_occlusion(outer, antagonist, np.asarray(up, dtype=float), prefs.occlusion_distance, far, lift=False)
+        again, _ = adjust_occlusion(outer, antagonist, np.asarray(up, dtype=float), prefs.prep_occlusion_distance, far, lift=False)
         nfold("咬合2")
         occlusion["occlusal_clearance_mm"] = again.get("occlusal_clearance_mm")
         occlusion["occlusal_reduction_mm"] = round(occlusion.get("occlusal_reduction_mm", 0.0) + again.get("occlusal_reduction_mm", 0.0), 3)

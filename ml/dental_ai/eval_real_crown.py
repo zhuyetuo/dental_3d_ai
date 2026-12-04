@@ -199,6 +199,10 @@ def gen(a) -> None:
     if os.environ.get("EVAL_THICK"):  # 只为拆分步骤：EVAL_THICK=0 关掉补冠厚
         import dataclasses
         prefs = dataclasses.replace(prefs, crown_thickness=float(os.environ["EVAL_THICK"]))
+    if os.environ.get("EVAL_OCCL"):  # 对颌目标间隙（mm）
+        import dataclasses
+
+        prefs = dataclasses.replace(prefs, prep_occlusion_distance=float(os.environ["EVAL_OCCL"]))
     generator = make_generator(template_dir=os.environ.get("TEMPLATE_DIR"), preferences=prefs)
     outer_gen = _prep_outer_generator(generator) if os.environ.get("PREP_OUTER", "mirror") == "learned" else None
     names = _cases(Path(a.data), a.split, a.n, a.start)

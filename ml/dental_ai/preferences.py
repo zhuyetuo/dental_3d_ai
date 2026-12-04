@@ -17,6 +17,7 @@ Category = Literal["crown", "bridge", "inlay_onlay", "coping", "nightguard", "cu
 class DesignPreferences:
     contacts_distance: float = -0.03  # 与近远中邻牙的距离
     occlusion_distance: float | None = 0.05  # 与对颌牙的最小距离（原 0.30 照 dentalai.ai，评分卡量到牙冠整体偏瘦 0.2–0.35 mm，改成轻接触）；None = 不做咬合调整（对颌只给生成模型看）
+    prep_occlusion_distance: float | None = 0.30  # 预备体冠与对颌的最小距离：30 例真实技师冠中位间隙约 0.30 mm，0.05 时 26/30 例咬穿对颌、咬合面偏高；None = 不做咬合调整
     cement_gap: float = 0.03  # 预备体冠内表面与预备体之间的粘接间隙（场景 B）
     crown_thickness: float = 0.50  # 最小冠厚度（场景 B）
     gum_relief: float = 0.05  # 缺失牙底面到牙龈的距离；<0 为压入牙龈的卵圆形桥体
