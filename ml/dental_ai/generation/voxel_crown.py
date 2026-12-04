@@ -92,17 +92,21 @@ class VoxDataset:
 
         z = np.load(self.files[i])
         rng = np.random.default_rng() if self.train else np.random.default_rng(i)
-        prep, ctx, ct, crown = z["prep"], z["ctx"], z["ctx_type"], z["crown"].astype(np.float32)
+        prep, ctx, ct, crown = z["prep"], z["ctx"], z["ctx_type"].astype(np.int64), z["crown"].astype(np.float32)
+        if ct.size and ct.max() >= 2 and not (ct == 0).any():
+            ct = ct - 1  # 兼容 Bite2Text 缓存（1=邻牙, 2=对颌）→ 统一到 0=邻牙, 1=对颌
         c = crop_center(prep)
         if self.train:
             c = c + rng.normal(0, 0.4, 3)  # 中心抖动，推理时预备体估的中心也会偏
-        gt = crown[rng.choice(len(crown), N_GT, replace=False)]
+        gt = crown[rng.choice(len(crown), N_GT, replace=len(crown) < N_GT)]
+        n_surf = 20000
+        csurf = crown if len(crown) == n_surf else crown[rng.choice(len(crown), n_surf, replace=len(crown) < n_surf)]
         ctx6 = np.zeros((N_CTX, 4), np.float32)
         m = min(len(ctx), N_CTX)
         sel = rng.choice(len(ctx), m, replace=False)
         ctx6[:m, :3], ctx6[:m, 3] = ctx[sel] - c, ct[sel] + 1  # 1 = 邻牙、2 = 对颌、0 = 空
         t = lambda a: torch.from_numpy(np.ascontiguousarray(a, dtype=np.float32))  # noqa: E731
-        return {"prep": t(prep - c), "ctx": t(ctx6), "crown": t(crown[:, :3] - c), "crown_n": t(crown[:, 3:6]),
+        return {"prep": t(prep - c), "ctx": t(ctx6), "crown": t(csurf[:, :3] - c), "crown_n": t(csurf[:, 3:6]),
                 "gt": t(np.concatenate([gt[:, :3] - c, gt[:, 3:]], 1)), "center": t(c)}
 
 
@@ -261,12 +265,19 @@ def cmpl(pos, nrm, gt, occl_w: float = 0.0):
 
 # ---------------------------------------------------------------- 训练
 def train(cache: list[Path], val: Path | None, out: Path, epochs: int, batch: int, lr: float, f0: int,
-          refine_from: int, workers: int, init: Path | None, max_val: int, occl_w: float = 0.0, deep_sup: float = 0.0) -> None:
+          refine_from: int, workers: int, init: Path | None, max_val: int, occl_w: float = 0.0, deep_sup: float = 0.0,
+          exclude: Path | None = None) -> None:
     import torch
     import torch.nn.functional as F
 
     device = "cuda"
     files = sorted(f for c in cache for f in c.glob("*.npz"))
+    multi_tooth = len(cache) > 1
+    if exclude is not None and exclude.exists():
+        ex = set(exclude.read_text(encoding="utf-8").split())
+        n0 = len(files)
+        files = [f for f in files if f.stem not in ex and f.stem.split("_")[0] not in ex]
+        print(json.dumps({"excluded": n0 - len(files), "multi_tooth": multi_tooth}), flush=True)
     vfiles = sorted(val.glob("*.npz"))[:max_val] if val else []
     dl = torch.utils.data.DataLoader(VoxDataset(files, True), batch_size=batch, shuffle=True, num_workers=workers,
                                      drop_last=True, persistent_workers=True, pin_memory=True)
@@ -321,7 +332,7 @@ def train(cache: list[Path], val: Path | None, out: Path, epochs: int, batch: in
         if vdl is not None:
             rec.update(validate(model, vdl, device))
         print(json.dumps(rec), flush=True)
-        state = {"state": model.state_dict(), "f0": f0, "epoch": ep, "val": rec}
+        state = {"state": model.state_dict(), "f0": f0, "multi_tooth": multi_tooth, "epoch": ep, "val": rec}
         torch.save(state, out.with_suffix(".last.pt"))
         score = rec.get("val_cd_l2", rec["cd"] or rec["bce"])
         if use_ref and score < best:
@@ -909,11 +920,21 @@ class VoxelRefinedGenerator:
     accepts_margin = True
     accepts_prep = True
     TEETH = (16, 26)
+    POSTERIOR_TEETH = (14, 15, 16, 17, 24, 25, 26, 27, 34, 35, 36, 37, 44, 45, 46, 47)
 
     def __init__(self, base, shape, model_path, iters: int = 150, lap: float = 0.5, init: str = "shape"):
         self.base, self.shape, self.model_path = base, shape, Path(model_path)
         self.iters, self.lap, self.init = iters, lap, init
         self._model = None
+        self._teeth = self.TEETH
+        try:
+            import os
+            import torch
+            ck = torch.load(self.model_path, map_location="cpu", weights_only=False)
+            if ck.get("multi_tooth") or os.environ.get("VOXEL_MULTI_TOOTH", "0") == "1":
+                self._teeth = self.POSTERIOR_TEETH
+        except Exception:
+            pass
 
     def __getattr__(self, k):  # style、library 等照 base 的
         if k in ("base",):
@@ -929,7 +950,7 @@ class VoxelRefinedGenerator:
         return b.generate(ctx, target)
 
     def generate(self, ctx, target, margin=None, prep=None):
-        if target.fdi not in self.TEETH or prep is None or len(prep.faces) < 20:
+        if target.fdi not in self._teeth or prep is None or len(prep.faces) < 20:
             return self._gen_base(ctx, target, margin, prep)
         try:
             try:
@@ -972,7 +993,7 @@ class VoxelRefinedGenerator:
         if self._model is None:
             self._model = load(self.model_path)
         rot = canonical_rotation(estimate_arch_frame(ctx.mesh, ctx.labels, ctx.jaw), ctx.jaw)
-        sign = np.array([-1.0, 1, 1]) if target.fdi // 10 == 2 else np.ones(3)
+        sign = np.array([-1.0, 1, 1]) if (target.fdi // 10) in (2, 3) else np.ones(3)
         A = rot.T @ np.diag(sign) @ R_DATA  # 世界坐标 @ A = 数据坐标
         to_data = lambda x: np.asarray(x, float) @ A  # noqa: E731
         rng = np.random.default_rng(0)
@@ -1074,6 +1095,7 @@ def main() -> None:
     t.add_argument("--max-val", type=int, default=200)
     t.add_argument("--occl-w", type=float, default=0.0, help="CMPL 里咬合面（牙冠上部）点的额外权重")
     t.add_argument("--deep-sup", type=float, default=0.0, help="多尺度监督的权重（0 = 不用）")
+    t.add_argument("--exclude", type=Path, default=None, help="不参与训练的样本/病人清单")
     e = sub.add_parser("eval")
     e.add_argument("--data", type=Path, required=True); e.add_argument("--split", default="test")
     e.add_argument("--model", type=Path, required=True); e.add_argument("--out", type=Path, required=True)
@@ -1087,7 +1109,7 @@ def main() -> None:
         print("cached", build_cache(a.data, a.split, a.out, a.workers))
     elif a.cmd == "train":
         a.out.parent.mkdir(parents=True, exist_ok=True)
-        train(a.cache, a.val, a.out, a.epochs, a.batch_size, a.lr, a.f0, a.refine_from, a.workers, a.init, a.max_val, a.occl_w, a.deep_sup)
+        train(a.cache, a.val, a.out, a.epochs, a.batch_size, a.lr, a.f0, a.refine_from, a.workers, a.init, a.max_val, a.occl_w, a.deep_sup, a.exclude)
     elif a.shape_model:
         evaluate_mesh(a.data, a.split, a.model, a.shape_model, a.out, a.limit, a.iters, a.lap, a.trunc, a.free_rim)
     else:
