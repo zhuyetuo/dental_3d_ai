@@ -83,6 +83,16 @@ def test_retract_lowers_margin(arch):
     assert np.median(tr0 @ up) - np.median(tr1 @ up) > 0.8
 
 
+def test_fill_proximal_consistent(arch):
+    """补邻面：只追加本牙顶点 / 三角形，原来的顶点不动，标签长度跟着变。"""
+    mesh, labels = arch
+    p0, _, l0 = simulate_preparation_v2(mesh, labels, "lower", 46, retract=1.5, return_labels=True)
+    p1, tr, l1 = simulate_preparation_v2(mesh, labels, "lower", 46, retract=1.5, fill_proximal=True, return_labels=True)
+    assert len(l1) == len(p1.vertices) >= len(p0.vertices)
+    assert np.allclose(np.asarray(p1.vertices)[: len(p0.vertices)], np.asarray(p0.vertices))
+    assert (l1[len(l0):] == 46).all() and len(tr) > 20
+
+
 def test_gsmooth_constant_and_resolution_free():
     rng = np.random.default_rng(0)
     p = rng.uniform(-5, 5, (4000, 3))

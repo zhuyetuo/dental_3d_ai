@@ -212,8 +212,12 @@ REAL_PREP_KW = dict(proximal_from="gum", proximal_band=0.3, occlusal=2.5, occlus
 # 前磨牙 3.04 → 3.70（真实 4.33）、57° → 27°（真实 27°）。聚合角包络放到 11°（排龈后根面直，3° 时总聚合角只剩 10–18°）。
 # 还差：邻面颈缘起伏 2.5 mm（真实 1.3–1.5，和 scallop 参数无关——口扫在接触点以下没有牙面，邻面颈缘只能落在扫描到的地方），
 # 前牙仍是薄片、偏矮。用排龈时目标牙冠要用新标签（simulate_preparation_v2(..., return_labels=True)），根面那一圈算牙冠。
-REAL_PREP_KW_V2 = dict(occlusal=1.5, axial=1.0, taper_deg=11.0, round_sigma=0.0, flatten=0.7, scallop=0.0,
-                       margin_above_gum=0.0, proximal_band=0.3, retract=1.5)
+# 12-04 晚：上面“邻面起伏 2.5”查清了——邻面接触点以下口扫没有牙面，预备体邻面是个缺口，真值颈缘点顺着缺口边往上爬。
+# 加 fill_proximal（_fill_proximal 按柱坐标插值补邻面轴壁、去掉缺口边上的假颈缘点）后起伏可控，重新扫：
+# 前磨牙 高 4.32（真实 4.33）聚合角 27.7°（27.1°）起伏 1.33（1.28）；磨牙 3.92（4.14）28.4°（36.4°）1.24（1.50）。
+# 前牙仍差（loss 切牙 2.5、尖牙 1.9）：只用于后牙。
+REAL_PREP_KW_V2 = dict(occlusal=1.5, axial=1.0, taper_deg=16.0, round_sigma=0.0, flatten=0.7, scallop=0.35,
+                       margin_above_gum=0.0, proximal_band=0.3, retract=0.75, fill_proximal=True)
 
 
 def simulate_preparation(
@@ -472,6 +476,90 @@ def retract_gingiva(
     return mesh, labels
 
 
+def _fill_proximal(mesh, labels, fdi, axis, up, u, w, margin_height, truth_pts, bins: int = 72, dh: float = 0.25):
+    """补邻面轴壁（12-04）：口扫在接触点以下拍不到邻面，预备体邻面从接触点往下是个缺口（真值颈缘点顺着缺口边往上爬，
+    邻面颈缘起伏量出来 2.5 mm，真实 1.3–1.5）。把本牙表面按柱坐标 (方位角, 高度) 分格，每格取最大半径（外表面）；
+    每个方位从颈缘线到这一列最高的已有格之间的空格，按同一高度上左右最近的已有方位插值半径（邻面轴壁基本是平的），
+    生成补片三角形（不和原网格缝合，标成本牙）。真值颈缘：去掉比颈缘线高 0.5 mm 以上的点（缺口边），补上补片最底一行。"""
+    v = np.asarray(mesh.vertices)
+    t = np.nonzero(labels == fdi)[0]
+    d = v[t] - axis
+    th = np.arctan2(d @ w, d @ u)
+    h = d @ up
+    r = np.linalg.norm(d - np.outer(h, up), axis=1)
+    centers = (np.arange(bins) + 0.5) / bins * 2 * np.pi - np.pi
+    mh = margin_height(centers)
+    h0 = float(mh.min())
+    nh = int(np.ceil((float(h.max()) - h0) / dh)) + 1
+    if nh < 3:
+        return mesh, labels, truth_pts
+    kb = np.floor((th + np.pi) / (2 * np.pi) * bins).astype(int) % bins
+    kh = np.floor((h - h0) / dh).astype(int)
+    ok = (kh >= 0) & (kh < nh)
+    R = np.full((bins, nh), np.nan)
+    np.fmax.at(R, (kb[ok], kh[ok]), r[ok])
+    hc = h0 + (np.arange(nh) + 0.5) * dh
+    filled = np.zeros_like(R, dtype=bool)
+    Rf = R.copy()
+    for j in range(nh):
+        occ = np.isfinite(R[:, j])
+        if occ.sum() < 2:
+            continue
+        xs = np.nonzero(occ)[0]
+        interp = np.interp(np.arange(bins), xs, R[xs, j], period=bins)
+        for b in range(bins):
+            col = np.isfinite(R[b])
+            if occ[b] or not col.any() or hc[j] < mh[b] or j > np.nonzero(col)[0].max():
+                continue
+            Rf[b, j] = interp[b]
+            filled[b, j] = True
+    if not filled.any():
+        return mesh, labels, truth_pts
+    # 补片：格点 (b, j) → 顶点；四个角都有半径、且至少一个是补的格子 → 两个三角形
+    idx = -np.ones((bins, nh), dtype=np.int64)
+    pts = []
+    for b in range(bins):
+        for j in range(nh):
+            if np.isfinite(Rf[b, j]):
+                idx[b, j] = len(pts)
+                a = centers[b]
+                pts.append(axis + Rf[b, j] * (np.cos(a) * u + np.sin(a) * w) + hc[j] * up)
+    faces = []
+    for b in range(bins):
+        b2 = (b + 1) % bins
+        for j in range(nh - 1):
+            q = [idx[b, j], idx[b2, j], idx[b2, j + 1], idx[b, j + 1]]
+            if min(q) < 0 or not (filled[b, j] or filled[b2, j] or filled[b2, j + 1] or filled[b, j + 1]):
+                continue
+            faces += [[q[0], q[1], q[2]], [q[0], q[2], q[3]]]
+    if not faces:
+        return mesh, labels, truth_pts
+    pts = np.asarray(pts)
+    used = np.unique(np.asarray(faces))
+    remap = -np.ones(len(pts), dtype=np.int64)
+    remap[used] = np.arange(len(used))
+    n0 = len(v)
+    new_v = np.vstack([v, pts[used]])
+    new_f = np.vstack([np.asarray(mesh.faces), remap[np.asarray(faces)] + n0])
+    out = trimesh.Trimesh(new_v, new_f, process=False)
+    lab = np.concatenate([labels, np.full(len(used), fdi, dtype=labels.dtype)])
+    # 真值颈缘线
+    dt = truth_pts - axis
+    tth = np.arctan2(dt @ w, dt @ u)
+    keep = (dt @ up) < margin_height(tth) + 0.5
+    bottoms = []
+    for b in range(bins):
+        js = np.nonzero(filled[b])[0]
+        if len(js) and (not np.isfinite(R[b, : js.min()]).any()):
+            j = js.min()
+            a = centers[b]
+            bottoms.append(axis + Rf[b, j] * (np.cos(a) * u + np.sin(a) * w) + hc[j] * up)
+    tp = truth_pts[keep]
+    if bottoms:
+        tp = np.vstack([tp, np.asarray(bottoms)])
+    return out, lab, tp
+
+
 def simulate_preparation_v2(
     mesh: trimesh.Trimesh,
     labels: np.ndarray,
@@ -490,6 +578,7 @@ def simulate_preparation_v2(
     retract: float = 0.0,
     retract_keep_scallop: float = 1.0,
     retract_papilla: float = 1.5,
+    fill_proximal: bool = False,
     return_labels: bool = False,
     **_ignored,
 ):
@@ -628,6 +717,9 @@ def simulate_preparation_v2(
     rim = e[(labels[e[:, 0]] == fdi) != (labels[e[:, 1]] == fdi)].ravel()
     rim = np.unique(rim[moved[rim]])
     truth = np.concatenate([outer, rim])
+    truth_pts = mesh.vertices[truth]
+    if fill_proximal:
+        mesh, labels, truth_pts = _fill_proximal(mesh, labels, fdi, axis, up, u, w, margin_height, truth_pts)
     if return_labels:
-        return mesh, mesh.vertices[truth], labels
-    return mesh, mesh.vertices[truth]
+        return mesh, truth_pts, labels
+    return mesh, truth_pts
