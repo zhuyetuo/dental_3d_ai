@@ -117,6 +117,12 @@ def _process_patient(args_tuple):
                 c_pts_d = to_data(c_pts) - c
                 c_nrm_d = to_data(c_nrm)
                 c_nrm_d /= np.linalg.norm(c_nrm_d, axis=1, keepdims=True).clip(1e-8)
+                # 12-05：口扫分割标签偶尔串到远处（目标牙冠里混进离预备体 8–20 mm 的杂点），这种样本训练时补全损失爆掉，
+                # 前牙约 2%：超出体素框（±10 mm）或离预备体 6 mm 以上的点超过 0.2% 就不要
+                from scipy.spatial import cKDTree
+
+                if (np.abs(c_pts_d) >= 9.8).any(1).mean() > 0.002 or (cKDTree(pp_c).query(c_pts_d)[0] > 6.0).mean() > 0.002:
+                    continue
                 # 确保法线朝向牙冠外部
                 if ((c_pts_d - c_pts_d.mean(axis=0)) * c_nrm_d).sum() < 0:
                     c_nrm_d = -c_nrm_d
