@@ -390,3 +390,22 @@ CrownFusion 30 例（都是 16 号，完整流程、同一套后处理，轮廓 
 - 工作区里有别的会话没提交的改动（`docs/resources.md`、`eval_real_missing.py`、`radial_library.py`、`segmentation/deep.py`、`docs/assets/cases/` 等），**不要 `git add -A`**，只提交自己改的文件。
 - 技师咬合面库 `models/generation/occl_library`（1.3 GB）不进 git，构建命令在 `occl_library.py` 的文档字符串里。
 - 依赖装进 `docker/Dockerfile.*` / `backend/Dockerfile`（CUDA 12.8 基础镜像，3090 / 4090 / 5090 通用）。
+
+## 12-04 预备体模拟器校准 + ToothCraft 外部基线
+
+**预备体模拟器（ml/dental_ai/synthetic.py，commit ec25d51）**
+- 旧 `REAL_PREP_KW` 在 CF16 30 例上复核不成立：咬合磨除 0.82 mm（真实 1.75）、近远中中部 0.00（真实 1.59）、高度 2.98（真实 4.32）。
+- 新增 `simulate_preparation_v2` + `REAL_PREP_KW_V2`：平的咬合台、轮廓随牙、聚合角包络。CF16 上磨除量接近真实
+  （occlusal 1.2→咬合 1.42、1.6→1.87；axial 0.9→近远中 1.13 / 颊舌 1.17，真实 1.59 / 1.24）。另修了切牙底面。
+- 按公开代型统计（die_stats）的打分 v1 最优反而更好（loss 0.84 vs v2 1.24）：两个尺子不一致，主要因为
+  **模拟出来的代型都太矮**（3.0 vs 4.3 mm）。真实颈缘平均在龈下约 2 mm（排龈后备牙），自然牙数据只到龈缘。
+  下一步：做“排龈 / 龈下颈缘”模拟（露出一段根面、重新打标签、颈缘下移），再用它给其他牙位造数据。
+- 切牙仍偏离（顶部比例 0.2 vs 0.09）。工具：/tmp/die_stats.py、/tmp/prep_stats.py、/tmp/prep_sweep.py（Pool 16 防 OOM）。
+
+**ToothCraft（arXiv 2603.26588，公开权重）在 CF 30 例上**
+- 代码 ~/zyt/ext/ToothCraft，权重 ~/zyt/ext/tc_dl（SHA 已核），额外依赖 ~/zyt/ext/tc_pylib，脚本 ~/zyt/ext/tc_run.py。
+- 正常 / 带对颌两个模型 × 两种前后朝向 + 上下镜像对照：都只是把预备体略加厚还回来，不补牙冠（咬合侧新增体素中位 0）。
+  它是用小的几何缺损训练的，整冠预备体超出分布。带对颌模型 8 例一批会爆 24G 显存，用 TC_BS=2。
+- 原始外表面直接打分（runs/real/cmp_tcr）：轮廓 IoU 0.47 vs 线上 0.93，倒角距离 2.18 vs 0.21 mm，30/30 例线上更好。
+  进牙冠流程时外表面边界不是一圈，会退回镜像模板（runs/real/tcc_*，全是模板结果，不代表 ToothCraft）。
+- 结论：不用它的权重；可借鉴的是它的数据合成管线思路（已用在预备体模拟器上）。
