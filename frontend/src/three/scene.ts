@@ -241,7 +241,7 @@ export function computeArchViewFrame(geometry: THREE.BufferGeometry, labels?: Ar
 /** 按包围球中心和半径对准相机（有解剖坐标系 frame 时自动统一到前上方 45° 咬合视角）。 */
 export function frameBounds(ctx: SceneContext, center: THREE.Vector3, radius: number, frame?: ViewFrame) {
   const r = Math.max(radius, 5);
-  ctx.controls.target.copy(center);
+  (ctx.controls as unknown as { target: THREE.Vector3 }).target.copy(center);
   if (frame) {
     ctx.camera.up.copy(frame.up);
     ctx.camera.position
