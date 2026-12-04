@@ -42,7 +42,10 @@ x-backend-common: &backend-common
     # 风格引导倍数：模型已经把“放大 4 倍的引导”蒸馏进设计风格（11-17），所以这里是 1（只算一遍）；生成后抹平 0.8 像素去掉麻点
     RADIAL_STYLE_W: "1"
     # 12-02 换回 11-29 的底座（0acb7ff，体素方法 / 换模型之前）：0.8；12-01 起的 0.2 + 细节放大 1.25 见下面 PREP_OUTER_MODEL 的注释
-    RADIAL_SMOOTH: "0.8"
+    RADIAL_SMOOTH: "0.3"
+    RADIAL_DETAIL_GAIN: "1.2"
+    REBUILD_CONTACT_LATERAL: "3.2"
+    REBUILD_CONTACT_CLIP_K: "0.25"
     # 末端牙（只有一侧有邻牙，比如缺第二磨牙、后面没有智齿）单独的扩散模型：用末端牙样本训过，配沿牙弓外推的投影中心（11-17）
     RADIAL_MODEL_TERMINAL: /models/generation/radial_diffusion_terminal.pt
     # 预备体牙冠的外表面：learned = 和缺失牙一样用形状模型 + 扩散补细节（天然风格，11-18 预备体评分卡：整体形状好 15%、高度更准，牙尖位置比镜像对侧牙差）；mirror = 镜像对侧牙

@@ -1093,7 +1093,9 @@ class _ContactField:
         k = int(torch.argmin(g))
         return float(g[k]), k, float(far[k])
 
-    def grow(self, phi, k: int, far_k: float, amount: float, lateral: float = 2.0):
+    def grow(self, phi, k: int, far_k: float, amount: float, lateral: float | None = None):
+        if lateral is None:
+            lateral = float(os.environ.get("REBUILD_CONTACT_LATERAL", "2.0"))
         nb_z = self.nb_shape[1]
         bk = self.b0 + (k // nb_z + 0.5) * self.cell
         zk = self.z0 + (k % nb_z + 0.5) * self.cell
@@ -1106,7 +1108,8 @@ class _ContactField:
         return phi - w * amount
 
     def clip(self, phi, pen: float, loose: float = 0.0):
-        """loose：0 = 保守限制，1 = 宽松限制，中间按比例插。"""
+        """loose：0 = 保守限制，1 = 宽松限制，中间按比例插。
+        REBUILD_CONTACT_CLIP_K > 0 时用多项式 smooth-max 替代硬 max，消除邻接面一刀切的折棱。"""
         import torch
 
         nv = self.near_v
@@ -1114,6 +1117,12 @@ class _ContactField:
             nv = torch.where(torch.isfinite(self.near_loose), self.near_v + (self.near_loose - self.near_v) * float(loose), self.near_v)
         lim = self.s - (nv + pen)
         ok = torch.isfinite(nv) & self.beyond
+        clip_k = float(os.environ.get("REBUILD_CONTACT_CLIP_K", "0.0"))
+        if clip_k > 1e-4:
+            # 多项式 smooth-max：在 |phi - lim| < clip_k 的过渡带平滑倒角，消除硬截断折棱
+            hk = (0.5 + 0.5 * (phi - lim) / clip_k).clamp(0.0, 1.0)
+            clipped = lim * (1.0 - hk) + phi * hk + clip_k * hk * (1.0 - hk)
+            return torch.where(ok, clipped, phi)
         return torch.where(ok, torch.maximum(phi, lim), phi)
 
 
