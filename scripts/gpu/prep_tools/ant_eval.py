@@ -65,6 +65,8 @@ def gen(out, shard, n):
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
     prefs = DesignPreferences()
+    if os.environ.get("ANT_UNDERCUTS"):  # 调试：keep = 不填倒凹
+        prefs.undercuts = os.environ["ANT_UNDERCUTS"]
     generator = make_generator(template_dir=os.environ.get("TEMPLATE_DIR"), preferences=prefs)
     og = _prep_outer_generator(generator)
     k, m = (int(x) for x in shard.split("/"))

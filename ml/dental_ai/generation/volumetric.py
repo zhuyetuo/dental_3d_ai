@@ -355,7 +355,7 @@ def _margin_floor_grid(origin: np.ndarray, h: float, shape: tuple[int, int, int]
 
 
 # 前牙颈缘缝合实验开关（12-05，默认全关）：REBUILD_ANT_OPEN / BLEND / CUT / FLOOR / TLO / DM / LOFT /
-# EMERGE（出龈收拢）/ CLOSE_BAND（闭运算避开颈缘带）/ DEFOLD（过渡带加强去折角）/ FLOODOCC（外表面按“走不到”体素化） / CUTC（切口方位绕颈缘中心）。
+# EMERGE（出龈收拢）/ CLOSE_BAND（闭运算避开颈缘带）/ DEFOLD（过渡带加强去折角）/ FLOODOCC（外表面按“走不到”体素化） / CUTC（切口方位绕颈缘中心）/ CGATE（邻接门槛按本方位颈缘）。
 # 8 颗难例上逐个和组合试过，没有一个比现行做法稳定更好（不可打印 6/8 → 6–8/8）。根因：前牙外形在颈缘高度比颈缘宽 0.5–1.6 mm，
 # 切口离颈缘远，过渡带太长就翻边；需要“外形在颈缘处收拢”这一级（模型或出龈轮廓），不是缝合局部能修好的。见 docs/HANDOFF.md。
 
@@ -1412,11 +1412,20 @@ def rebuild_volume(
             w_up = w_up * w_up * (3.0 - 2.0 * w_up)
             # 邻接只在颈缘线以上 contact_floor mm 起作用（牙龈高度上不拉）
             c_floor = float(os.environ.get("REBUILD_CONTACT_FLOOR", "0.8"))
-            contact_gate = (zs_g - z_floor_xy) > c_floor
+            z_c_xy = z_floor_xy
+            ant_cg = float(os.environ.get("REBUILD_ANT_CGATE", "0")) if anterior else 0.0
+            if ant_cg > 0:
+                # 前牙（12-05）：邻接只在“本方位”颈缘以上 ant_cg mm 起作用。原来按 ±15° 窗口里的最低颈缘高度算，前牙邻面颈缘比最低处
+                # 高 3–5 mm，邻接一路长到颈缘，在邻面颈缘外立起一堵 1–1.7 mm 的墙（剖面上体积面在保厚壳和外表面外面），
+                # 切口落在墙上，离颈缘 1 mm 以上 → 过渡带翻边。
+                z_c_xy = torch.as_tensor(_margin_z_by_theta(origin, h, shape, crown_margin_loc), device=_resolve_device("cuda"))[:, :, None]
+                c_floor = ant_cg
+            contact_gate = (zs_g - z_c_xy) > c_floor
             contact_w = None
             if os.environ.get("REBUILD_CONTACT_SOFT", "1") == "1":
-                contact_w = ((zs_g - z_floor_xy - c_floor + 0.3) / 0.6).clamp(0.0, 1.0)
+                contact_w = ((zs_g - z_c_xy - c_floor + 0.3) / 0.6).clamp(0.0, 1.0)
                 contact_w = contact_w * contact_w * (3.0 - 2.0 * contact_w)
+            del z_c_xy
             del z_floor_xy
 
             ramp_lo = 0.20
