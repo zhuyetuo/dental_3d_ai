@@ -448,6 +448,20 @@ def _emergence_converge(V: np.ndarray, outer_loop: np.ndarray, rim: np.ndarray, 
     return Vn, {"emerge_med": round(float(np.median(d)), 3), "emerge_max": round(float(d.max()), 3)}
 
 
+def _cap_closed(mesh: trimesh.Trimesh, loop: np.ndarray, drop: float = 0.0) -> np.ndarray:
+    """前牙（12-05）：开放网格沿边界环 loop 用扇形盖子封口（扇心 = 环的重心再往下 drop mm），返回三角形汤 (M, 3, 3)。
+    代替竖直裙边：前牙邻面颈缘陡，从高处竖直挂下来的裙边会穿过下面的预备体面，射线奇偶体素化在穿过的地方里外颠倒。"""
+    v = np.asarray(mesh.vertices, float)
+    f = np.asarray(mesh.faces, np.int64)
+    L = np.asarray(loop, np.int64)
+    top = v[L]
+    ctr = top.mean(0)
+    ctr[2] = ctr[2] - drop
+    nxt = np.roll(top, -1, axis=0)
+    cap = np.stack([top, nxt, np.broadcast_to(ctr, top.shape)], axis=1)
+    return np.vstack([v[f], cap])
+
+
 def _resolve_saddles_gpu(phi, max_iters: int = 30):
     """单调消除 3D 格网中导致 Surface Nets 产生 4-边的所有 2x2 面棋盘格 [-,+;+,-] 鞍点。"""
     import torch
@@ -1322,6 +1336,10 @@ def rebuild_volume(
     z_skirt = float(origin[2] - 2.0)
     outer_tris = _ext_skirt(outer_loc, outer_loop, z_skirt)
     prep_tris = _ext_skirt(inner_loc, inner_loop, z_skirt)
+    ant_cap = float(os.environ.get("REBUILD_ANT_PREPCAP", "-1")) if anterior else -1.0
+    if ant_cap >= 0:
+        prep_tris = _cap_closed(inner_loc, inner_loop, drop=ant_cap)
+        info["ant_prepcap"] = ant_cap
 
     try:
         with torch.no_grad():

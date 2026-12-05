@@ -21,7 +21,7 @@ d = next(p for p in root.iterdir() if p.is_dir() and p.name not in ("rb", "st"))
 up = np.asarray(json.loads((d / "info.json").read_text())["up"], float)
 up /= np.linalg.norm(up)
 rb = root / "rb"
-L = {k: trimesh.load(rb / f"{k}.ply", process=False) for k in ("in_outer", "outer_solid", "shell", "vol", "cut", "out") if (rb / f"{k}.ply").exists()}
+L = {k: trimesh.load(rb / f"{k}.ply", process=False) for k in ("in_outer", "outer_solid", "shell", "vol", "cut", "out", "prep_skirt") if (rb / f"{k}.ply").exists()}
 die = trimesh.load(d / "die.ply", process=False)
 out = L["out"]
 R = out.vertices[boundary_loops(out)[0]]
@@ -35,7 +35,7 @@ for i in order:
         pick.append(i)
     if len(pick) == 6:
         break
-style = [("预备体", die, "#555555", 1.6), ("重建前外表面", L.get("in_outer"), "#2c7be5", 1.2), ("外表面实体", L.get("outer_solid"), "#15aabf", 0.8),
+style = [("预备体裙边实体", L.get("prep_skirt"), "#f59f00", 3.0), ("预备体", die, "#555555", 1.6),("重建前外表面", L.get("in_outer"), "#2c7be5", 1.2), ("外表面实体", L.get("outer_solid"), "#15aabf", 0.8),
          ("保厚壳", L.get("shell"), "#ae3ec9", 1.0), ("体积面", L.get("vol"), "#2b8a3e", 1.2), ("最终外表面", out, "#e8590c", 2.0)]
 fig, axes = plt.subplots(2, 3, figsize=(18, 12))
 for ax, i in zip(axes.ravel(), pick):
