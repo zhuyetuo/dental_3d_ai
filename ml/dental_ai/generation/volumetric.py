@@ -354,7 +354,8 @@ def _margin_floor_grid(origin: np.ndarray, h: float, shape: tuple[int, int, int]
     return np.interp(x, idx, low, period=bins).astype(np.float32)
 
 
-# 前牙颈缘缝合实验开关（12-05，默认全关）：REBUILD_ANT_OPEN / BLEND / CUT / FLOOR / TLO / DM / LOFT。
+# 前牙颈缘缝合实验开关（12-05，默认全关）：REBUILD_ANT_OPEN / BLEND / CUT / FLOOR / TLO / DM / LOFT /
+# EMERGE（出龈收拢）/ CLOSE_BAND（闭运算避开颈缘带）/ DEFOLD（过渡带加强去折角）/ FLOODOCC（外表面按“走不到”体素化）。
 # 8 颗难例上逐个和组合试过，没有一个比现行做法稳定更好（不可打印 6/8 → 6–8/8）。根因：前牙外形在颈缘高度比颈缘宽 0.5–1.6 mm，
 # 切口离颈缘远，过渡带太长就翻边；需要“外形在颈缘处收拢”这一级（模型或出龈轮廓），不是缝合局部能修好的。见 docs/HANDOFF.md。
 
@@ -393,6 +394,58 @@ def _margin_z_by_theta(origin: np.ndarray, h: float, shape: tuple[int, int, int]
     ys = np.arange(shape[1], dtype=float) * h + float(origin[1])
     gx, gy = np.meshgrid(xs, ys, indexing="ij")
     return np.interp(np.arctan2(gy, gx), te, ze).astype(np.float32)
+
+
+def _emergence_converge(V: np.ndarray, outer_loop: np.ndarray, rim: np.ndarray, band: float = 1.2,
+                        nbin: int = 72, max_shift: float = 2.0) -> tuple[np.ndarray, dict]:
+    """出龈收拢（前牙，12-05）：外表面在颈缘高度比颈缘环宽时，按方位把颈缘以上 band mm 内的外表面水平径向收进来，
+    颈缘高度处收满（外表面底部正好落在颈缘环上），往上平滑减到 0。切口于是贴着颈缘，过渡带短、不用往里折。
+    V：局部坐标外表面顶点；rim：局部坐标颈缘环（冠颈缘 + 边缘厚度）。只往里收，不往外推。"""
+    c = rim[:, :2].mean(0)
+    tr = np.arctan2(rim[:, 1] - c[1], rim[:, 0] - c[0])
+    rr = np.hypot(rim[:, 0] - c[0], rim[:, 1] - c[1])
+    o = np.argsort(tr)
+    te = np.concatenate([tr[o] - 2 * np.pi, tr[o], tr[o] + 2 * np.pi])
+
+    def at(th, val):
+        return np.interp(th, te, np.tile(val[o], 3))
+
+    q = V[:, :2] - c
+    th = np.arctan2(q[:, 1], q[:, 0])
+    r = np.hypot(q[:, 0], q[:, 1])
+    dz = V[:, 2] - at(th, rim[:, 2])
+    rt = at(th, rr)
+    kb = np.floor((th + np.pi) / (2 * np.pi) * nbin).astype(int) % nbin
+    # 每个方位格：颈缘高度附近（-0.15 ~ +0.3 mm）外表面的最大半径 − 颈缘半径；没有就看外表面底边环
+    near = (dz > -0.15) & (dz < 0.3)
+    loop_mask = np.zeros(len(V), bool)
+    loop_mask[np.asarray(outer_loop, int)] = True
+    d = np.full(nbin, np.nan)
+    ex = r - rt
+    for b in range(nbin):
+        sel = near & (kb == b)
+        if not sel.any():
+            sel = loop_mask & (kb == b)
+        if sel.any():
+            d[b] = ex[sel].max()
+    ok = ~np.isnan(d)
+    if ok.sum() < nbin // 3:
+        return V, {"emerge": "skip"}
+    xb = np.arange(nbin)
+    d = np.interp(xb, np.concatenate([xb[ok] - nbin, xb[ok], xb[ok] + nbin]), np.tile(d[ok], 3))
+    d = np.clip(d, 0.0, max_shift)
+    for _ in range(2):  # 方位上轻微平滑，避免一格一格的台阶
+        d = 0.5 * d + 0.25 * (np.roll(d, 1) + np.roll(d, -1))
+    tb = (xb + 0.5) / nbin * 2 * np.pi - np.pi
+    dv = np.interp(th, np.concatenate([tb - 2 * np.pi, tb, tb + 2 * np.pi]), np.tile(d, 3))
+    w = np.clip(1.0 - dz / band, 0.0, 1.0)
+    w = w * w * (3 - 2 * w)
+    shift = np.minimum(dv * w, 0.7 * r)
+    Vn = V.copy()
+    scale = (r - shift) / np.maximum(r, 1e-6)
+    Vn[:, 0] = c[0] + q[:, 0] * scale
+    Vn[:, 1] = c[1] + q[:, 1] * scale
+    return Vn, {"emerge_med": round(float(np.median(d)), 3), "emerge_max": round(float(d.max()), 3)}
 
 
 def _resolve_saddles_gpu(phi, max_iters: int = 30):
@@ -1245,6 +1298,11 @@ def rebuild_volume(
     crown_margin_loc = to_loc(crown_margin_w)
     margin_loc = to_loc(margin)
     rim_loc = to_loc(rim_w)
+    ant_emerge = float(os.environ.get("REBUILD_ANT_EMERGE", "0")) if anterior else 0.0
+    if ant_emerge > 0:
+        _v, _ei = _emergence_converge(np.asarray(outer_loc.vertices, float), outer_loop, rim_loc, band=ant_emerge)
+        outer_loc = trimesh.Trimesh(_v, np.asarray(outer_loc.faces), process=False)
+        info.update(_ei)
 
     all_v = np.vstack([outer_loc.vertices, inner_loc.vertices, rim_loc])
     lo = all_v.min(axis=0)
@@ -1272,6 +1330,26 @@ def rebuild_volume(
             occ_outer_raw = voxelize_solid_gpu(outer_tris, origin, h, shape)
             occ_prep = voxelize_solid_gpu(prep_tris, origin, h, shape)
             occ_outer_raw = ndimage.binary_fill_holes(occ_outer_raw)
+            if anterior and os.environ.get("REBUILD_ANT_FLOODOCC", "0") == "1":
+                # 前牙（12-05）：前牙外表面牙冠中段常有褶 / 自交（壁厚 < 0.12 mm 的点占 1–7%，射线法几十处自交），射线奇偶体素化在那里
+                # 打出隧道（close_r=0 的等值面亏格 10–120），只好一路加闭运算到半径 7，闭运算顺带把牙颈内凹填平 → 颈缘套子 → 颈缘带翻边。
+                # 改成“从格子外面不穿过表面走不到的地方都算实体”：褶和自交包在里面的都算实体，开口朝外的凹槽仍保留。
+                _skm = trimesh.Trimesh(outer_tris.reshape(-1, 3), np.arange(len(outer_tris) * 3).reshape(-1, 3), process=False)
+                _surf = _rasterize_surface(_skm, origin, h, shape, n_samples=int(np.clip(_skm.area / (h * h) * 40, 500_000, 16_000_000)))
+                _seed = np.zeros(shape, bool)
+                for _ax in range(3):
+                    for _end in (0, -1):
+                        _sl = [slice(None)] * 3
+                        _sl[_ax] = _end
+                        _seed[tuple(_sl)] = True
+                _seed &= ~_surf & ~occ_outer_raw
+                _outside = ndimage.binary_propagation(_seed, mask=~_surf)
+                _occ_f = ~_outside
+                _ratio = float(_occ_f.sum()) / max(float(occ_outer_raw.sum()), 1.0)
+                info["ant_floodocc_ratio"] = round(_ratio, 3)
+                if 0.95 < _ratio < 1.25:
+                    occ_outer_raw = _occ_f
+                del _skm, _surf, _seed, _outside, _occ_f
             occ_prep = ndimage.binary_fill_holes(occ_prep)
             occ_prep_surf = occ_prep | _rasterize_surface(inner_loc, origin, h, shape)
             info["t_vox"] = round(time.time() - t0, 2)
@@ -1457,6 +1535,17 @@ def rebuild_volume(
                     occ_c = (_binary_closing_gpu(occ_union_base, close_r) if os.environ.get("REBUILD_CLOSE_GPU", "1") == "1"
                              else ndimage.binary_closing(occ_union_base, iterations=close_r))
                     tt = _tick(tp, "close", tt)
+                    ant_cb = float(os.environ.get("REBUILD_ANT_CLOSE_BAND", "0")) if anterior else 0.0
+                    if ant_cb > 0:
+                        # 前牙（12-05）：前牙切端薄，close_r=0 常因亏格 / 盲缝被拒，一路加到 close_r=7（0.4 mm 闭运算），
+                        # 闭运算把牙颈的内凹（颈缘上方外形鼓出、颈缘处收回）整圈填平 → 颈缘高度多一圈套子、切口落在套子上、颈缘带翻边。
+                        # 闭运算只用在本方位颈缘以上 ant_cb mm；颈缘带保留原占据场（切端等拓扑毛病不在这里）。
+                        _zm = _margin_z_by_theta(origin, h, shape, crown_margin_loc)
+                        _zs = np.arange(shape[2], dtype=np.float32) * h + float(origin[2])
+                        _band = (_zs[None, None, :] - _zm[:, :, None]) < ant_cb
+                        occ_c = np.where(_band, occ_union_base, occ_c)
+                        info["ant_close_band"] = ant_cb
+                        del _zm, _zs, _band
                     occ_c = ndimage.binary_fill_holes(occ_c)
                     tt = _tick(tp, "fill", tt)
                     if exact:  # 闭运算填掉的地方和原网格差得多，自动保留 EDT
@@ -1645,6 +1734,9 @@ def rebuild_volume(
         return None, info
     info["iso"] = iso_kind
     info["close_r"] = close_used
+    if os.environ.get("REBUILD_DBG_RIM") == "1":
+        print("[dbg_rim] iso", iso_kind, "close_r", close_used, "parts", info.get("t_iso_parts"), "vol_folds", info.get("vol_folds"), "euler", info.get("euler"),
+              {k: v for k, v in info.items() if k.startswith(("emerge", "ant_"))}, flush=True)
     info["euler"] = int(vol_mesh.euler_number)
     info["t_iso"] = round(time.time() - t0, 2)
     info["vol_faces"] = int(len(vol_mesh.faces))
@@ -1737,6 +1829,22 @@ def rebuild_volume(
             break
         _local_laplacian_folds(out_loc, mov_fold, rounds=25, ring=5, iters=6, thr=0.12, edge_mask=edge_off)
         _flip_fold_edges(out_loc, mov_fold, max_passes=4)
+
+    ant_defold = int(os.environ.get("REBUILD_ANT_DEFOLD", "0")) if anterior else 0
+    if ant_defold > 0:
+        # 前牙（12-05）：前牙颈缘陡、切口离颈缘远（0.5–1.3 mm），过渡带上残留的折角落在颈缘 0.3–0.6 mm（可打印检查算这段），
+        # 上面 6 轮清不掉。这里在过渡带里（离颈缘 ≤ 2 mm）用更大的邻域、更多轮继续松弛 + 翻边，直到 0.25 mm 外没有折角。
+        band_mv = mov_fold & (d_rim < 2.0)
+        for _ in range(ant_defold):
+            ae_mid = out_loc.vertices[out_loc.face_adjacency_edges].mean(axis=1)
+            edge_off = cKDTree(crown_margin_loc).query(ae_mid)[0] > 0.25
+            fe_off = _fast_fold_edges(np.asarray(out_loc.vertices, float), np.asarray(out_loc.faces), out_loc.face_adjacency)
+            if not len(fe_off) or not edge_off[fe_off].any():
+                break
+            _local_laplacian_folds(out_loc, band_mv, rounds=40, ring=8, iters=10, thr=0.2, edge_mask=edge_off)
+            _flip_fold_edges(out_loc, band_mv, max_passes=6)
+        fe_off = _fast_fold_edges(np.asarray(out_loc.vertices, float), np.asarray(out_loc.faces), out_loc.face_adjacency)
+        info["ant_defold_left"] = int(len(fe_off))
 
     if any(len(g_) > 2 for g_ in group_rows(out_loc.edges_sorted, require_count=None)):
         info["fail"] = "non-manifold"
