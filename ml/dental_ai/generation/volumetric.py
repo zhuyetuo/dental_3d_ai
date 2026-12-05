@@ -355,7 +355,7 @@ def _margin_floor_grid(origin: np.ndarray, h: float, shape: tuple[int, int, int]
 
 
 # 前牙颈缘缝合实验开关（12-05，默认全关）：REBUILD_ANT_OPEN / BLEND / CUT / FLOOR / TLO / DM / LOFT /
-# EMERGE（出龈收拢）/ CLOSE_BAND（闭运算避开颈缘带）/ DEFOLD（过渡带加强去折角）/ FLOODOCC（外表面按“走不到”体素化）。
+# EMERGE（出龈收拢）/ CLOSE_BAND（闭运算避开颈缘带）/ DEFOLD（过渡带加强去折角）/ FLOODOCC（外表面按“走不到”体素化） / CUTC（切口方位绕颈缘中心）。
 # 8 颗难例上逐个和组合试过，没有一个比现行做法稳定更好（不可打印 6/8 → 6–8/8）。根因：前牙外形在颈缘高度比颈缘宽 0.5–1.6 mm，
 # 切口离颈缘远，过渡带太长就翻边；需要“外形在颈缘处收拢”这一级（模型或出龈轮廓），不是缝合局部能修好的。见 docs/HANDOFF.md。
 
@@ -1757,11 +1757,14 @@ def rebuild_volume(
     # 6. 在颈缘线上方 cut_gap 处做整三角形流形切割（按同方位角 θ 插值颈缘高度，防止扇贝形颈缘跨面误切）
     t0 = time.time()
     v_vol = np.asarray(vol_mesh.vertices, float)
-    th_cm = np.arctan2(crown_margin_loc[:, 1], crown_margin_loc[:, 0])
+    # 前牙（12-05）：方位角绕颈缘中心算（REBUILD_ANT_CUTC=1）。局部坐标原点不在颈缘中心（差 0.5 mm 左右），前牙邻面颈缘陡，
+    # 方位差几度、插出来的颈缘高度就差 1 mm 以上，切口在邻面切高 / 切低
+    _cc = crown_margin_loc[:, :2].mean(0) if (anterior and os.environ.get("REBUILD_ANT_CUTC", "0") == "1") else np.zeros(2)
+    th_cm = np.arctan2(crown_margin_loc[:, 1] - _cc[1], crown_margin_loc[:, 0] - _cc[0])
     o_cm = np.argsort(th_cm)
     th_ext = np.concatenate([th_cm[o_cm] - 2 * np.pi, th_cm[o_cm], th_cm[o_cm] + 2 * np.pi])
     z_ext = np.tile(crown_margin_loc[o_cm, 2], 3)
-    z_cm_at_v = np.interp(np.arctan2(v_vol[:, 1], v_vol[:, 0]), th_ext, z_ext)
+    z_cm_at_v = np.interp(np.arctan2(v_vol[:, 1] - _cc[1], v_vol[:, 0] - _cc[0]), th_ext, z_ext)
     d_rim_v = cKDTree(rim_loc).query(v_vol)[0]
     z_rel = v_vol[:, 2] - z_cm_at_v
     if ant_cut:

@@ -754,6 +754,9 @@ def generate_prep_crown(
     # 真实病例 30 例（完整流程、只比技师边缘以上）：slide 比 stretch 轮廓好 10 / 差 3、剖面好 12 / 差 2，但中位只好 0.003 mm；
     # 而 slide 在牙面上折出大量翻折（10531：重建前 >90° 尖棱 846 处、离颈缘 2–3 mm 几百处；stretch 186 处、几乎都在颈缘线上），
     # 体积重建清不干净（可打印 97% vs 100%）。默认仍用 stretch
+    if os.environ.get("PREP_DUMP_STAGES"):
+        os.makedirs(os.environ["PREP_DUMP_STAGES"], exist_ok=True)
+        outer.export(os.path.join(os.environ["PREP_DUMP_STAGES"], "00_生成.ply"))
     if os.environ.get("PREP_MORPH", "stretch") == "slide":
         _morph_outer_slide(outer, outer_loop, crown_margin, frame, margin_thickness)
     else:
@@ -838,6 +841,11 @@ def generate_prep_crown(
     dbg = os.environ.get("PREP_DEBUG")
 
     def nfold(tag):  # PREP_DEBUG=1：打印每一步之后外表面的尖棱 / 翻折数和离颈缘的分布（找翻边是哪一步出来的）
+        _sd = os.environ.get("PREP_DUMP_STAGES")
+        if _sd:  # 调试：每一步之后的外表面存成 PLY（按顺序编号），找褶 / 自交是哪一步出来的
+            os.makedirs(_sd, exist_ok=True)
+            _k = len([f for f in os.listdir(_sd) if f.endswith(".ply")])
+            outer.export(os.path.join(_sd, f"{_k:02d}_{tag.strip().replace(' ', '_')}.ply"))
         if dbg:
             fn = outer.face_normals
             adj = outer.face_adjacency
@@ -852,29 +860,58 @@ def generate_prep_crown(
     if ramp_w > 0:
         x = np.clip((dmarg - (gap_taper + 0.5)) / ramp_w, 0.0, 1.0)
         contact_ramp = x * x * (3 - 2 * x)
+    # 前牙（12-05）：生成器给的外表面是干净的（0 处自交），褶 / 自交都是后面在网格上就地补冠厚、贴邻接（再加咬合磨）一步步推出来的
+    # （3 颗难例：贴颈缘后自交 5–35 处，补厚 / 邻接 / 咬合后 14–132 处，壁厚 < 0.12 mm 的顶点 1–7%）。体积法出口重建按构造保冠厚、
+    # 在距离场里做邻接，所以有显卡走体积法时前牙跳过这几步网格操作，外表面不再起褶，体素化不打隧道、不用加闭运算填平牙颈。
+    # PREP_ANT_MESHADJ：full = 照旧；occl = 只留咬合磨；none = 全跳过
+    try:
+        import torch as _torch_a
+        _vol_ok = _torch_a.cuda.is_available() and os.environ.get("PREP_REBUILD", "vol") == "vol"
+    except ImportError:
+        _vol_ok = False
+    _ant_adj = os.environ.get("PREP_ANT_MESHADJ", "full") if (fdi % 10 <= 3 and _vol_ok) else "full"
+
+    def _adj_contacts(*a, **k):
+        if _ant_adj == "full":
+            return adjust_contacts(*a, **k)
+        return {}, []
+
+    def _adj_occlusion(*a, **k):
+        if _ant_adj in ("full", "occl"):
+            return adjust_occlusion(*a, **k)
+        return {}, []
+
+    def _adj_thickness():
+        if _ant_adj == "full":
+            enforce_thickness()
+
+    def _adj_smooth():
+        if _ant_adj == "full":
+            smooth_creases()
+
     nfold("补厚前")
-    enforce_thickness()
+    _adj_thickness()
     nfold("补厚1")
-    smooth_creases()
+    _adj_smooth()
     nfold("平滑1")
     occlusion: dict = {}
     if antagonist is not None:
-        occlusion, occlusion_warnings = adjust_occlusion(outer, antagonist, np.asarray(up, dtype=float), prefs.prep_occlusion_distance, far)
+        occlusion, occlusion_warnings = _adj_occlusion(outer, antagonist, np.asarray(up, dtype=float), prefs.prep_occlusion_distance, far)
         warnings += [f"{fdi} {w}" for w in occlusion_warnings]
     # 邻接不做平滑：前磨牙邻面颈缘线高，接触点就在分界上方 1–2 mm，平滑会把推力抹掉（评分卡上邻接间隙变成 +0.2 mm）
     nfold("咬合1")
-    contacts, contact_warnings = adjust_contacts(outer, neighbors, prefs.contacts_distance, far, ramp=contact_ramp, iterations=24)
+    contacts, contact_warnings = _adj_contacts(outer, neighbors, prefs.contacts_distance, far, ramp=contact_ramp, iterations=24)
     nfold("邻接1")
-    smooth_creases()
+    _adj_smooth()
     nfold("平滑2")
-    enforce_thickness()  # 退开邻牙、平滑时可能变薄，再补一次厚度
+    _adj_thickness()  # 退开邻牙、平滑时可能变薄，再补一次厚度
     nfold("补厚2")
     # 平滑会把邻接处刚推出来的小鼓包也抹掉（评分卡上近中没接触的牙 21% → 45%）：再调一次邻接
-    contacts, contact_warnings = adjust_contacts(outer, neighbors, prefs.contacts_distance, far, ramp=contact_ramp, iterations=24)
+    contacts, contact_warnings = _adj_contacts(outer, neighbors, prefs.contacts_distance, far, ramp=contact_ramp, iterations=24)
     nfold("邻接2")
-    smooth_creases()
+    _adj_smooth()
     nfold("平滑3")
-    enforce_thickness()  # 第二次退开邻牙、平滑也可能变薄（评分卡上个别磨牙最薄 0.12 mm）
+    _adj_thickness()  # 第二次退开邻牙、平滑也可能变薄（评分卡上个别磨牙最薄 0.12 mm）
     nfold("补厚3")
     # 最后再贴一次邻接、之后不再平滑：上面的局部 Taubin 会把接触凸点抹掉一点（11-28 起邻接单测差 0.02–0.05 mm 过不了）。
     # 多数是往外贴；个别要往回缩时可能薄一点，后面的最薄检查会报出来。有显卡时体积法还会在距离场里再做一次邻接
@@ -885,10 +922,10 @@ def generate_prep_crown(
         _cuda0 = False
 
     if os.environ.get("PREP_FINAL_CONTACT", "0" if _cuda0 else "1") == "1":
-        contacts, contact_warnings = adjust_contacts(outer, neighbors, prefs.contacts_distance, far, ramp=contact_ramp, iterations=24)
+        contacts, contact_warnings = _adj_contacts(outer, neighbors, prefs.contacts_distance, far, ramp=contact_ramp, iterations=24)
         nfold("邻接3")
     if antagonist is not None:  # 邻接、补厚度都可能又顶到对颌：最后再磨一遍（只磨不抬），和缺失牙流程一样
-        again, _ = adjust_occlusion(outer, antagonist, np.asarray(up, dtype=float), prefs.prep_occlusion_distance, far, lift=False)
+        again, _ = _adj_occlusion(outer, antagonist, np.asarray(up, dtype=float), prefs.prep_occlusion_distance, far, lift=False)
         nfold("咬合2")
         occlusion["occlusal_clearance_mm"] = again.get("occlusal_clearance_mm")
         occlusion["occlusal_reduction_mm"] = round(occlusion.get("occlusal_reduction_mm", 0.0) + again.get("occlusal_reduction_mm", 0.0), 3)
