@@ -525,7 +525,7 @@ def poisson_project(verts, faces, pts, nrm, sigma: float = 1.0, blend: float = 1
     return np.asarray(out.vertices, float), np.asarray(faces)
 
 
-def occlusal_surface(verts, faces, pts, nrm, lib_dir):
+def occlusal_surface(verts, faces, pts, nrm, lib_dir, anterior: bool = False):
     """贴好的网格 → 最终外表面（数据坐标）：泊松重建表面 + 咬合面起伏。
     有技师咬合面库（lib_dir，OCCL_LIBRARY=1 默认开）时：泊松表面不加深窝沟，咬合面比 1 mm 细的起伏借检索 + 对齐后的技师牙冠；
     没有库或出错时：泊松表面 + 窝沟加深（VOXEL_GROOVE）+ 窝沟锐化（默认关）。返回 (verts, faces, info)。"""
@@ -534,6 +534,9 @@ def occlusal_surface(verts, faces, pts, nrm, lib_dir):
 
     info = {}
     lib_dir = Path(lib_dir)
+    if anterior:  # 前牙（切牙、尖牙）没有窝沟：咬合面库是 16 号的技师牙冠、窝沟加深 / 锐化都是给后牙的，只要光滑的泊松表面
+        v, f = poisson_project(verts, faces, pts, nrm, groove=0.0)
+        return v, f, {"occl_library": "anterior_skip"}
     if os.environ.get("OCCL_LIBRARY", "1") == "1" and (lib_dir / "keys.npz").exists():
         try:
             from .occl_library import borrow
@@ -1055,7 +1058,7 @@ class VoxelRefinedGenerator:
             if len(loops) == 1 and len(pm.faces) > 500:
                 verts, faces = np.asarray(pm.vertices, float), np.asarray(pm.faces)
                 lib_dir = self.model_path.parent / "occl_library"
-                if os.environ.get("OCCL_LIBRARY", "1") == "1" and (lib_dir / "keys.npz").exists():
+                if os.environ.get("OCCL_LIBRARY", "1") == "1" and (lib_dir / "keys.npz").exists() and target.fdi % 10 > 3:
                     try:
                         from .occl_library import borrow
                         v1, extra = borrow(verts, faces, lib_dir)
@@ -1070,7 +1073,8 @@ class VoxelRefinedGenerator:
             verts, faces = fit_mesh(to_data(tooth.crown.vertices), np.asarray(tooth.crown.faces), [], p, self.iters, lap,
                                     subdivide=len(tooth.crown.vertices) < 5000)
             if surface == "poisson":  # 逐顶点贴点会带体素点的噪声（表面密密麻麻的小凹凸），投到泊松重建的光滑表面上
-                verts, faces, extra = occlusal_surface(verts, faces, p, pn, self.model_path.parent / "occl_library")
+                verts, faces, extra = occlusal_surface(verts, faces, p, pn, self.model_path.parent / "occl_library",
+                                                       anterior=target.fdi % 10 <= 3)
                 tooth.info.update(extra)
         crown = trimesh.Trimesh(verts @ np.linalg.inv(A), faces, process=False)
         if ((crown.triangles_center - crown.vertices.mean(axis=0)) * crown.face_normals).sum() < 0:

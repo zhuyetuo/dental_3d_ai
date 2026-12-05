@@ -354,6 +354,47 @@ def _margin_floor_grid(origin: np.ndarray, h: float, shape: tuple[int, int, int]
     return np.interp(x, idx, low, period=bins).astype(np.float32)
 
 
+# 前牙颈缘缝合实验开关（12-05，默认全关）：REBUILD_ANT_OPEN / BLEND / CUT / FLOOR / TLO / DM / LOFT。
+# 8 颗难例上逐个和组合试过，没有一个比现行做法稳定更好（不可打印 6/8 → 6–8/8）。根因：前牙外形在颈缘高度比颈缘宽 0.5–1.6 mm，
+# 切口离颈缘远，过渡带太长就翻边；需要“外形在颈缘处收拢”这一级（模型或出龈轮廓），不是缝合局部能修好的。见 docs/HANDOFF.md。
+
+
+def _margin_floor_local(origin: np.ndarray, h: float, shape: tuple[int, int, int], margin_loc: np.ndarray, z_floor: np.ndarray,
+                        inset: float = 0.3, ramp: float = 0.5) -> np.ndarray:
+    """前牙（12-05）：颈缘线水平轮廓以外（含颈缘本身）用同方位的颈缘高度，轮廓以内（轴壁）才用方位窗口最低高度 z_floor。
+    只用 z_floor 时，预备体裙边在“窗口最低高度”和“本方位颈缘”之间那一段被当成颈缘以上、按冠厚外扩：前牙邻面颈缘比最低处
+    高 3–5 mm，牙颈外面多出一圈 ~0.5 mm 的套子（体积面在颈缘高度比颈缘靠外 0.3–0.8 mm），切口只能切在套子上，颈缘带翻边。"""
+    t = np.arctan2(margin_loc[:, 1], margin_loc[:, 0])
+    r = np.hypot(margin_loc[:, 0], margin_loc[:, 1])
+    o = np.argsort(t)
+    te = np.concatenate([t[o] - 2 * np.pi, t[o], t[o] + 2 * np.pi])
+    ze = np.tile(margin_loc[o, 2], 3)
+    re = np.tile(r[o], 3)
+    Nx, Ny = shape[0], shape[1]
+    xs = np.arange(Nx, dtype=float) * h + float(origin[0])
+    ys = np.arange(Ny, dtype=float) * h + float(origin[1])
+    gx, gy = np.meshgrid(xs, ys, indexing="ij")
+    th = np.arctan2(gy, gx)
+    rr = np.hypot(gx, gy)
+    zm = np.interp(th, te, ze)
+    rm = np.interp(th, te, re)
+    wi = np.clip((rm - inset - rr) / ramp, 0.0, 1.0)
+    wi = wi * wi * (3 - 2 * wi)
+    return (wi * z_floor + (1.0 - wi) * np.maximum(zm, z_floor)).astype(np.float32)
+
+
+def _margin_z_by_theta(origin: np.ndarray, h: float, shape: tuple[int, int, int], margin_loc: np.ndarray) -> np.ndarray:
+    """每个 xy 格点按方位插值的颈缘高度（局部坐标，颈缘中心在原点）。"""
+    t = np.arctan2(margin_loc[:, 1], margin_loc[:, 0])
+    o = np.argsort(t)
+    te = np.concatenate([t[o] - 2 * np.pi, t[o], t[o] + 2 * np.pi])
+    ze = np.tile(margin_loc[o, 2], 3)
+    xs = np.arange(shape[0], dtype=float) * h + float(origin[0])
+    ys = np.arange(shape[1], dtype=float) * h + float(origin[1])
+    gx, gy = np.meshgrid(xs, ys, indexing="ij")
+    return np.interp(np.arctan2(gy, gx), te, ze).astype(np.float32)
+
+
 def _resolve_saddles_gpu(phi, max_iters: int = 30):
     """单调消除 3D 格网中导致 Surface Nets 产生 4-边的所有 2x2 面棋盘格 [-,+;+,-] 鞍点。"""
     import torch
@@ -763,7 +804,7 @@ def _smooth_scalar(mesh: trimesh.Trimesh, f: np.ndarray, iters: int = 4) -> np.n
     return f
 
 
-def _monotone_arc_loft(cut_mesh: trimesh.Trimesh, b_loop: np.ndarray, rim_pts: np.ndarray, rings: int = 3):
+def _monotone_arc_loft(cut_mesh: trimesh.Trimesh, b_loop: np.ndarray, rim_pts: np.ndarray, rings: int = 3, by_theta: bool = False):
     """把切口边界环 b_loop 严格流形地连到精确颈缘环 rim_pts（中间插 rings-1 圈均匀过渡）。"""
     mv = np.asarray(cut_mesh.vertices, float).copy()
     mf = np.asarray(cut_mesh.faces, np.int64)
@@ -780,6 +821,11 @@ def _monotone_arc_loft(cut_mesh: trimesh.Trimesh, b_loop: np.ndarray, rim_pts: n
     seg = np.linalg.norm(np.roll(R, -1, axis=0) - R, axis=1)
     tot_r = float(seg.sum())
     s_r = np.concatenate([[0.0], np.cumsum(seg[:-1])]) / max(tot_r, 1e-9)
+    if by_theta:
+        # 前牙（12-05）：颈缘环按“水平弧长”（只算 xy）参数化。前牙邻面颈缘陡（几 mm 高差），按 3D 弧长对应时切口环和颈缘环
+        # 在邻面错开一大截方位，过渡带三角形拧着走 → 翻边。按水平弧长对应 ≈ 按方位对应，两环同一方位的点连在一起。
+        seg = np.linalg.norm((np.roll(R, -1, axis=0) - R)[:, :2], axis=1) + 1e-6
+        s_r = np.concatenate([[0.0], np.cumsum(seg[:-1])]) / float(seg.sum())
 
     sub = 5
     dense_p, dense_s = [], []
@@ -792,7 +838,12 @@ def _monotone_arc_loft(cut_mesh: trimesh.Trimesh, b_loop: np.ndarray, rim_pts: n
     dense_p = np.vstack(dense_p)
     dense_s = np.concatenate(dense_s)
 
-    _, nn = cKDTree(dense_p).query(mv[B])
+    if by_theta:
+        # 切口环点按方位找颈缘上同方位的点（水平投影最近）
+        _, nn = cKDTree(dense_p[:, :2] / np.linalg.norm(dense_p[:, :2], axis=1, keepdims=True).clip(1e-6)).query(
+            mv[B, :2] / np.linalg.norm(mv[B, :2], axis=1, keepdims=True).clip(1e-6))
+    else:
+        _, nn = cKDTree(dense_p).query(mv[B])
     s_b_raw = dense_s[nn]
     start = int(np.argmin(s_b_raw))
     B = np.roll(B, -start)
@@ -1149,6 +1200,7 @@ def rebuild_volume(
     log=None,
     neighbors: dict | None = None,
     contact_target: float = -0.03,
+    anterior: bool = False,
 ):
     """体积法重建外表面：低显存 GPU 体素化 + 按构造保厚度 + 严格亏格 0 Surface Nets + 精确颈缘切割连接。"""
     import torch
@@ -1162,6 +1214,12 @@ def rebuild_volume(
     safety = float(os.environ.get("REBUILD_THICK_SAFETY", "0.05"))
     smooth_k = float(os.environ.get("REBUILD_SMIN_K", "0.14"))
     cut_gap = float(os.environ.get("REBUILD_CUT_GAP", "0.12"))
+    # 前牙（切牙 / 尖牙）颈缘：邻面陡升 3–5 mm，按方位角对高度的几步在那里扯出细尖刺 / 楔形，切开后颈缘带翻边
+    ant_open = int(os.environ.get("REBUILD_ANT_OPEN", "0")) if anterior else 0  # A：颈缘 ant_band 内外表面实体开运算（体素半径）
+    ant_blend = float(os.environ.get("REBUILD_ANT_BLEND", "0")) if anterior else 0.0  # B：颈缘 ant_blend mm 内外表面内收
+    ant_depth = float(os.environ.get("REBUILD_ANT_DEPTH", "1.5"))
+    ant_band = float(os.environ.get("REBUILD_ANT_BAND", "1.5"))
+    ant_cut = anterior and os.environ.get("REBUILD_ANT_CUT", "0") == "1"  # C：切口按垂直于颈缘线的局部高度
     sigma_outer = float(os.environ.get("REBUILD_SIGMA_OUTER", "0.8"))
     sigma_prep = float(os.environ.get("REBUILD_SIGMA_PREP", "0.7"))
     sigma_final = float(os.environ.get("REBUILD_SIGMA_FINAL", "0.65"))
@@ -1259,10 +1317,18 @@ def rebuild_volume(
 
             dm_cm = _margin_dist_gpu(origin, h, shape, dense_cm)
             dm_m = _margin_dist_gpu(origin, h, shape, dense_m)
-            dm_g = torch.maximum(dm_cm, dm_m)
+            if anterior and os.environ.get("REBUILD_ANT_DM", "0") == "1":
+                # 前牙（12-05）：保厚只按“离冠颈缘多远”放开。前牙检测出的预备体颈缘有几段离冠颈缘 2 mm 以上，取两者较大值时
+                # 冠颈缘处已按满厚 0.55 mm 外扩，体积面在颈缘高度多一圈套子 → 切口落在套子上、颈缘带翻边。后牙不变。
+                dm_g = dm_cm
+            else:
+                dm_g = torch.maximum(dm_cm, dm_m)
             del dm_cm, dm_m
 
-            z_floor_xy = torch.as_tensor(_margin_floor_grid(origin, h, shape, crown_margin_loc), device=_resolve_device("cuda"))[:, :, None]
+            _zf = _margin_floor_grid(origin, h, shape, crown_margin_loc)
+            if anterior and os.environ.get("REBUILD_ANT_FLOOR", "0") == "1":
+                _zf = _margin_floor_local(origin, h, shape, crown_margin_loc, _zf)
+            z_floor_xy = torch.as_tensor(_zf, device=_resolve_device("cuda"))[:, :, None]
             zs_g = (torch.arange(shape[2], dtype=torch.float32, device=_resolve_device("cuda")) * h + float(origin[2]))[None, None, :]
             w_up = ((zs_g - z_floor_xy) / 0.20).clamp(0.0, 1.0)
             w_up = w_up * w_up * (3.0 - 2.0 * w_up)
@@ -1281,8 +1347,47 @@ def rebuild_volume(
             s = u * u * (3.0 - 2.0 * u)
             t_hi = float(crown_thickness + safety)
             t_lo = float(margin_thickness)
-            target_t = t_lo + (t_hi - t_lo) * s * w_up
+            ant_tlo = float(os.environ.get("REBUILD_ANT_TLO", "0")) if anterior else 0.0
+            if ant_tlo > 0:
+                # 前牙（12-05）：最小边缘厚度 t_lo 在本方位颈缘高度处收到 0、往上 ant_tlo mm 内恢复。否则保厚壳在颈缘高度（及以下裙边）
+                # 比颈缘点靠外 ~t_lo，体积面在颈缘处多一圈套子，切口落在套子上，放样只能往里折 → 颈缘带翻边。后牙不变。
+                _zm = torch.as_tensor(_margin_z_by_theta(origin, h, shape, crown_margin_loc), device=_resolve_device("cuda"))[:, :, None]
+                wl = ((zs_g - _zm) / ant_tlo).clamp(0.0, 1.0)
+                wl = wl * wl * (3.0 - 2.0 * wl)
+                del _zm
+                t_base = t_lo * wl
+                target_t = t_base + (t_hi - t_base) * s * w_up
+                del wl, t_base
+            else:
+                target_t = t_lo + (t_hi - t_lo) * s * w_up
             phi_shell = phi_prep - target_t
+            if os.environ.get("REBUILD_DBG_RIM") == "1":
+                _ij = np.clip(np.round((crown_margin_loc - np.asarray(origin)) / h).astype(int), 0, np.asarray(shape) - 1)
+                _ix = tuple(torch.as_tensor(_ij[:, k], device=phi_prep.device) for k in range(3))
+                _tt = target_t[_ix].float().cpu().numpy() if target_t.dim() == 3 else np.full(len(_ij), float(target_t))
+                print("[dbg_rim] h", h, "origin", np.round(origin, 2), "margin center", np.round(crown_margin_loc.mean(0), 2),
+                      "t_lo", t_lo, "t_hi", t_hi, flush=True)
+                for _nm, _a in (("phi_prep", phi_prep[_ix].float().cpu().numpy()), ("target_t", _tt),
+                                ("phi_shell", phi_shell[_ix].float().cpu().numpy()), ("dm_g", dm_g[_ix].float().cpu().numpy())):
+                    print(f"[dbg_rim] {_nm:9s} p10 {np.percentile(_a, 10):+.3f} med {np.median(_a):+.3f} p90 {np.percentile(_a, 90):+.3f}", flush=True)
+            ant_sup = None
+            if ant_open > 0:
+                import torch.nn.functional as _F
+
+                _dev = _resolve_device("cuda")
+                _o = torch.as_tensor(occ_outer_raw, dtype=torch.float32, device=_dev)[None, None]
+                _k = 2 * ant_open + 1
+                _er = 1.0 - _F.max_pool3d(1.0 - _o, _k, 1, ant_open)
+                _op = _F.max_pool3d(_er, _k, 1, ant_open)[0, 0] > 0.5
+                _near = dm_g < ant_band
+                _new = torch.where(_near, _op, _o[0, 0] > 0.5)
+                info["ant_open_removed"] = int(((_o[0, 0] > 0.5) & ~_new).sum())
+                occ_outer_raw = _new.cpu().numpy()
+                del _o, _er, _op, _near, _new
+            if ant_blend > 0:
+                _xb = (1.0 - dm_g / ant_blend).clamp(0.0, 1.0)
+                ant_sup = ant_depth * _xb * _xb * (3.0 - 2.0 * _xb)
+                del _xb
             # 邻接（体积法里做）：每颗邻牙一个逐线比较的场；REBUILD_CONTACT=0 关
             cfields = {}
             if neighbors and os.environ.get("REBUILD_CONTACT", "1") == "1":
@@ -1297,6 +1402,14 @@ def rebuild_volume(
                         dense = to_loc(np.asarray(trimesh.sample.sample_surface(nb, int(np.clip(nb.area / 0.0009, 100_000, 400_000)), seed=1)[0]))
                         cfields[nfdi].setup_true(dense)
             z_cap = float(origin[2] + 3.0 * h)
+            _dbg_dump = os.environ.get("REBUILD_DUMP")
+            if _dbg_dump:  # 调试：两个裙边实体、保厚壳单独的等值面（世界坐标）
+                os.makedirs(_dbg_dump, exist_ok=True)
+                for _nm, _tr in (("outer_skirt", outer_tris), ("prep_skirt", prep_tris)):
+                    _m = trimesh.Trimesh(to_world(_tr.reshape(-1, 3)), np.arange(len(_tr) * 3).reshape(-1, 3), process=False)
+                    _m.export(os.path.join(_dbg_dump, f"{_nm}.ply"))
+                _sm = _surface_nets_rect(phi_shell, origin, h)
+                trimesh.Trimesh(to_world(_sm.vertices), np.asarray(_sm.faces), process=False).export(os.path.join(_dbg_dump, "shell.ply"))
             del dm_g, w_up, u, s, target_t, phi_prep
             info["t_edt"] = round(time.time() - t0, 2)
 
@@ -1329,6 +1442,12 @@ def rebuild_volume(
                         phi_outer = _gaussian3d_gpu(phi_outer, sigma_exact) - iso_bias
                     else:
                         phi_outer = _sdf_from_occ_gpu(occ_outer_raw, h, sigma=sigma_outer) - iso_bias
+                    if ant_sup is not None:
+                        phi_outer = phi_outer + ant_sup
+                    if os.environ.get("REBUILD_DUMP"):
+                        _om = _surface_nets_rect(phi_outer, origin, h)
+                        trimesh.Trimesh(to_world(_om.vertices), np.asarray(_om.faces), process=False).export(
+                            os.path.join(os.environ["REBUILD_DUMP"], "outer_solid.ply"))
                     hk = (0.5 + 0.5 * (phi_shell - phi_outer) / smooth_k).clamp(0.0, 1.0)
                     phi_final = phi_shell * (1.0 - hk) + phi_outer * hk - smooth_k * hk * (1.0 - hk)
                     del phi_outer, hk
@@ -1345,6 +1464,8 @@ def rebuild_volume(
                         phi_c = _gaussian3d_gpu(phi_c, max(sigma_exact, 0.5)) - iso_bias
                     else:
                         phi_c = _sdf_from_occ_gpu(occ_c, h, sigma=sigma_outer) - iso_bias
+                    if ant_sup is not None:
+                        phi_c = phi_c + ant_sup
                     hk = (0.5 + 0.5 * (phi_shell - phi_c) / smooth_k).clamp(0.0, 1.0)
                     phi_final = phi_shell * (1.0 - hk) + phi_c * hk - smooth_k * hk * (1.0 - hk)
                     del occ_c, phi_c, hk
@@ -1511,6 +1632,7 @@ def rebuild_volume(
                     if eul == 2 and nf == 0:
                         break
             del phi_shell, zs_g
+            ant_sup = None
             cfields.clear()
             if best_cand is not None:
                 _, vol_mesh, iso_kind, close_used = best_cand
@@ -1549,7 +1671,19 @@ def rebuild_volume(
     z_ext = np.tile(crown_margin_loc[o_cm, 2], 3)
     z_cm_at_v = np.interp(np.arctan2(v_vol[:, 1], v_vol[:, 0]), th_ext, z_ext)
     d_rim_v = cKDTree(rim_loc).query(v_vol)[0]
-    g = (v_vol[:, 2] - z_cm_at_v) + 0.4 * np.maximum(0.0, d_rim_v - 0.25) - cut_gap
+    z_rel = v_vol[:, 2] - z_cm_at_v
+    if ant_cut:
+        # 最近颈缘点处的局部“上”：咬合方向去掉颈缘切线分量（陡的邻面颈缘上是沿牙面往冠方，不是竖直）
+        cm = crown_margin_loc
+        dense = np.vstack([cm + (t / 4) * (np.roll(cm, -1, axis=0) - cm) for t in range(4)])
+        tang = np.vstack([np.roll(cm, -1, axis=0) - cm] * 4)
+        tang /= np.maximum(np.linalg.norm(tang, axis=1, keepdims=True), 1e-9)
+        _, jj = cKDTree(dense).query(v_vol)
+        T = tang[jj]
+        upl = np.array([0.0, 0.0, 1.0])[None] - T[:, 2:3] * T
+        upl /= np.maximum(np.linalg.norm(upl, axis=1, keepdims=True), 1e-9)
+        z_rel = ((v_vol - dense[jj]) * upl).sum(1)
+    g = z_rel + 0.4 * np.maximum(0.0, d_rim_v - 0.25) - cut_gap
     g = _smooth_scalar(vol_mesh, g, iters=3)
     cut_mesh = _manifold_cut_above(vol_mesh, g)
     if cut_mesh is None:
@@ -1581,7 +1715,8 @@ def rebuild_volume(
     # 7. 按切口到颈缘实际距离自适应确定过渡圈数（避免出现 0.35 mm 长细条），严格单调拉链 + 清零翻边
     d_b_rim = cKDTree(rim_loc).query(cut_mesh.vertices[loops[0]])[0]
     n_rings = int(np.clip(np.ceil(float(np.percentile(d_b_rim, 95)) / 0.08), 3, 6))
-    out_loc, rim_ring = _monotone_arc_loft(cut_mesh, loops[0], rim_loc, rings=n_rings)
+    out_loc, rim_ring = _monotone_arc_loft(cut_mesh, loops[0], rim_loc, rings=n_rings,
+                                           by_theta=anterior and os.environ.get("REBUILD_ANT_LOFT", "0") == "1")
     d_rim = cKDTree(out_loc.vertices[rim_ring]).query(out_loc.vertices)[0]
     fixed = np.ones(len(out_loc.vertices), bool)
     fixed[(d_rim > 1e-4) & (d_rim < cut_gap + 0.30)] = False

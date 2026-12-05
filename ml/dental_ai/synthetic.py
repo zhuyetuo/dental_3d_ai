@@ -766,6 +766,28 @@ def simulate_preparation_v2(
     rim = np.unique(rim[moved[rim]])
     truth = np.concatenate([outer, rim])
     truth_pts = mesh.vertices[truth]
+    if anterior:
+        # 前牙真值颈缘（12-05）：“没动的本牙顶点里挨着动过的” 在切牙上会混进标签串到根面 / 牙龈的长尾巴、口扫邻面缺口的边，
+        # 20 颗验证牙颈缘高差 3.7–6.8 mm（真实起伏 ~1.6）、离预备体最远 2.6 mm，牙冠流程拿到的是一条乱线。
+        # 改成按定义取：每个方位上、颈缘线高度 margin_height(θ) 处（−0.25–+0.05 mm，还没被磨的原牙面）半径最大的点（外表面）。
+        # 补邻面（fill_proximal）是按后牙柱坐标格子补的，在薄的切牙上补出一整圈牙外的假颈缘，前牙不用
+        tv = np.nonzero(labels == fdi)[0]
+        th_t, h_t = polar(v[tv])
+        rel_t = h_t - margin_height(th_t)
+        r_t = np.linalg.norm(horiz_of(v[tv]), axis=1)
+        nb_m = 120
+        kb_t = np.floor((th_t + np.pi) / (2 * np.pi) * nb_m).astype(int) % nb_m
+        win = (rel_t > -0.25) & (rel_t < 0.05)
+        pts_m = []
+        for bb in range(nb_m):
+            s = np.nonzero(win & (kb_t == bb))[0]
+            if len(s):
+                pts_m.append(v[tv[s[np.argmax(r_t[s])]]])
+        if len(pts_m) >= 0.5 * nb_m:
+            truth_pts = np.asarray(pts_m)
+        if return_labels:
+            return mesh, truth_pts, labels
+        return mesh, truth_pts
     if fill_proximal:
         mesh, labels, truth_pts = _fill_proximal(mesh, labels, fdi, axis, up, u, w, margin_height, truth_pts)
     if return_labels:

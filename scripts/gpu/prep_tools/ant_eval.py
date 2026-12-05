@@ -68,8 +68,9 @@ def gen(out, shard, n):
     generator = make_generator(template_dir=os.environ.get("TEMPLATE_DIR"), preferences=prefs)
     og = _prep_outer_generator(generator)
     k, m = (int(x) for x in shard.split("/"))
+    only = set(filter(None, os.environ.get("ANT_ONLY", "").split(",")))  # 只跑这几颗（调试用，如 F4922_11）
     for i, (pid, jaw, fdi) in enumerate(cases(n)):
-        if i % m != k:
+        if i % m != k or (only and f"{pid}_{fdi}" not in only):
             continue
         dst = out / f"{pid}_{fdi}"
         if (dst / "info.json").exists():

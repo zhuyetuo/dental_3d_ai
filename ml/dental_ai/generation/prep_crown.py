@@ -914,7 +914,7 @@ def generate_prep_crown(
             new_outer, rebuild_info = rebuild_volume(
                 outer, outer_loop, inner, inner_loop, frame,
                 prefs.crown_thickness, margin, gap_taper + 0.5, margin_thickness=margin_thickness, log=lg,
-                neighbors=neighbors, contact_target=prefs.contacts_distance,
+                neighbors=neighbors, contact_target=prefs.contacts_distance, anterior=fdi % 10 <= 3,
             )
             cv = rebuild_info.get("contacts_vol")
             if new_outer is not None and cv:

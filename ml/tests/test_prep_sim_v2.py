@@ -125,3 +125,23 @@ def test_prep_kw_v2_by_tooth():
 
     assert prep_kw_v2(11)["anterior"] is True and prep_kw_v2(43)["anterior"] is True
     assert prep_kw_v2(16) == REAL_PREP_KW_V2 and "anterior" not in prep_kw_v2(45)
+
+
+def test_anterior_margin_on_surface_one_ring(arch):
+    """前牙真值颈缘按定义取：每个方位一个点、都在本牙网格顶点上（不混进远处的标签尾巴），绕牙一圈，不补邻面。"""
+    from scipy.spatial import cKDTree
+
+    mesh, labels = arch
+    up = _frame(mesh, labels)
+    prep, truth, lab = simulate_preparation_v2(mesh, labels, "lower", 41, anterior=True, retract=0.75, fill_proximal=True,
+                                               return_labels=True)
+    assert len(lab) == len(prep.vertices) == len(mesh.vertices)  # 前牙不补邻面：没有追加顶点
+    tv = np.asarray(prep.vertices)[lab == 41]
+    assert cKDTree(tv).query(truth)[0].max() < 1e-9
+    c = tv.mean(0)
+    d = truth - c
+    u = np.cross(up, [1.0, 0, 0]); u /= np.linalg.norm(u)
+    w = np.cross(up, u)
+    th = np.sort(np.arctan2(d @ w, d @ u))
+    gaps = np.diff(np.concatenate([th, [th[0] + 2 * np.pi]]))
+    assert gaps.max() < np.pi / 2  # 绕牙一圈，没有缺一大段
