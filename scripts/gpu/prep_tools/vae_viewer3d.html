@@ -42,10 +42,10 @@ canvas{width:100%;height:100%;display:block}
 <main>
   <aside id=list></aside>
   <div id=wrap><canvas id=c></canvas>
-    <div class=lbl id=lblL style="left:10px">真牙冠</div><div class=lbl id=lblR style="left:calc(50% + 10px)">重建</div>
+    <div class=lbl id=lblL style="left:10px">真牙冠</div><div class=lbl id=lblR style="left:calc(50% + 10px)">重建</div><div class=lbl id=lblV hidden>体素模型</div>
     <div id=info></div>
     <div id=legend hidden><div class=bar></div><div class=tick><span>0</span><span id=emid>0.2</span><span id=emax>≥0.4 mm</span></div>
-      <div style="font-size:11px;color:var(--mute);margin-top:3px">真牙冠上红 = 重建缺了这块<br>重建上红 = 偏离真牙冠</div></div>
+      <div id=legTxt style="font-size:11px;color:var(--mute);margin-top:3px">真牙冠上红 = 重建缺了这块<br>重建上红 = 偏离真牙冠</div></div>
   </div>
 </main>
 <script>
@@ -53,7 +53,7 @@ canvas{width:100%;height:100%;display:block}
 const $=s=>document.querySelector(s);
 const cv=$("#c"), gl=cv.getContext("webgl",{antialias:true});
 const S={mode:"side",color:"plain",prep:false,clipAx:-1,clipPos:0,clipSign:1,psize:0.75,yaw:0.5,pitch:0.45,dist:36,tgt:[0,0,0]};
-let eps=[], cur=null, curCase=0, bufs={}, meta=null, base="";
+let eps=[], cur=null, curCase=0, bufs={}, meta=null, base="", REC="重建";
 
 // ---------- GL ----------
 const VS=`attribute vec3 aP;attribute vec3 aN;attribute float aE;attribute float aR;
@@ -98,7 +98,8 @@ function draw(){
   const dpr=window.devicePixelRatio||1,W=cv.clientWidth*dpr,H=cv.clientHeight*dpr;
   if(cv.width!==W||cv.height!==H){cv.width=W;cv.height=H}
   gl.clearColor(.93,.94,.95,1);gl.viewport(0,0,W,H);gl.disable(gl.SCISSOR_TEST);gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
-  const c=cam(),side=S.mode==="side",vw=side?W/2:W,fov=30*Math.PI/180;
+  const c=cam(),side=S.mode==="side",np=side?(bufs.vox?3:2):1,vw=Math.floor(W/np);
+  const asp=vw/H,fov=2*Math.atan(Math.tan(15*Math.PI/180)*Math.max(1,0.9/asp));  // 栏窄时视野放宽，整颗牙放得下
   gl.uniformMatrix4fv(U.uMV,false,c.m);gl.uniformMatrix4fv(U.uPr,false,persp(fov,vw/H,1,200));
   gl.uniform1f(U.uSc,H/(2*Math.tan(fov/2)));
   const cl=[0,0,0,0];if(S.clipAx>=0){cl[S.clipAx]=S.clipSign;cl[3]=-S.clipSign*S.clipPos}
@@ -108,8 +109,12 @@ function draw(){
   if(side){
     vp(0,vw,()=>{drawSet(bufs.gt,IVORY,err);if(S.prep)drawSet(bufs.prep,PREP,false)});
     vp(vw,vw,()=>{drawSet(bufs.rec,IVORY,err);if(S.prep)drawSet(bufs.prep,PREP,false)});
+    if(bufs.vox)vp(2*vw,vw,()=>{drawSet(bufs.vox,IVORY,err);if(S.prep)drawSet(bufs.prep,PREP,false)});
   }else{vp(0,W,()=>{drawSet(bufs.gt,BLUE,err);drawSet(bufs.rec,IVORY,err);if(S.prep)drawSet(bufs.prep,PREP,false)})}
-  $("#lblR").hidden=!side;$("#lblL").textContent=side?"真牙冠":"蓝 = 真牙冠 · 米色 = 重建（哪个露在外面就是哪个更鼓）";
+  const css=cv.clientWidth/np;
+  $("#lblR").style.left=(css+10)+"px";$("#lblV").style.left=(2*css+10)+"px";
+  $("#lblR").hidden=!side;$("#lblV").hidden=!(side&&bufs.vox);
+  $("#lblL").textContent=side?"真牙冠":`蓝 = 真牙冠 · 米色 = ${REC}（哪个露在外面就是哪个更鼓）`;
   $("#legend").hidden=!err;
 }
 let raf=0;const redraw=()=>{if(!raf)raf=requestAnimationFrame(()=>{raf=0;draw()})};
@@ -140,20 +145,24 @@ async function loadCase(i){
   curCase=i;const c=meta.cases[i];
   const get=async k=>{if(!c.n[k])return null;const r=await fetch(`${base}/${c.i}_${k}.bin`);if(!r.ok)return null;return mkBuf(await r.arrayBuffer(),c.n[k])};
   Object.values(bufs).forEach(o=>o&&gl.deleteBuffer(o.b));
-  bufs={gt:await get("gt"),rec:await get("rec"),prep:await get("prep")};
+  bufs={gt:await get("gt"),rec:await get("rec"),prep:await get("prep"),vox:await get("vox")};
   document.querySelectorAll(".case").forEach((b,j)=>b.classList.toggle("on",j===i));
   const f=x=>x==null?"—":x.toFixed(3);
-  $("#info").innerHTML=`<b>【${c.group}】${c.name}</b> · 第 ${meta.epoch} 轮<br>平均误差 ${f(c.cd)} mm · 90% 的点 &lt; ${f(c.p90)} mm · 真牙冠上重建缺失（&gt;0.3 mm）${(c.hole*100).toFixed(1)}%`+
+  $("#info").innerHTML=`<b>【${c.group}】${c.name}</b> · 第 ${meta.epoch} 轮<br>${REC}平均误差 ${f(c.cd)} mm · 90% 的点 &lt; ${f(c.p90)} mm · 真牙冠上${REC}缺失（&gt;0.3 mm）${(c.hole*100).toFixed(1)}%`+
+    (c.vox_cd!=null?`<br>线上体素模型平均误差 ${f(c.vox_cd)} mm`:"")+
     (meta.pool?`<br><span style="color:var(--mute)">筛查池 ${meta.pool.n} 颗：中位 ${f(meta.pool.median)} / 90% 分位 ${f(meta.pool.p90)} mm</span>`:"");
   redraw();
 }
 async function loadEpoch(tag){
   const keep=meta&&meta.cases[curCase]?meta.cases[curCase].name:null;
   base=`${tag}_3d`;meta=await (await fetch(`${base}/cases.json`)).json();
+  REC=meta.rec_label||"重建";const T=meta.title||"形状编码器";
+  document.title=`${T} 3D 查看`;$("header h1").textContent=`${T} · 3D 查看`;$("#lblR").textContent=REC;
+  $("#legTxt").innerHTML=`真牙冠上红 = ${REC}缺了这块<br>${REC}${meta.title?" / 体素模型":""}上红 = 偏离真牙冠`;
   $("#emid").textContent=(meta.err_max/2).toFixed(2);$("#emax").textContent=`≥${meta.err_max} mm`;
   const L=$("#list");L.innerHTML="";let g="";
   meta.cases.forEach((c,j)=>{if(c.group!==g){g=c.group;L.insertAdjacentHTML("beforeend",`<h3>${g}</h3>`)}
-    const b=document.createElement("button");b.className="case";b.innerHTML=`${c.name}<small>误差 ${c.cd.toFixed(3)} mm · 缺失 ${(c.hole*100).toFixed(1)}%</small>`;
+    const b=document.createElement("button");b.className="case";b.innerHTML=`${c.name}<small>${c.vox_cd!=null?`生成 ${c.cd.toFixed(3)} / 体素 ${c.vox_cd.toFixed(3)} mm`:`误差 ${c.cd.toFixed(3)} mm · 缺失 ${(c.hole*100).toFixed(1)}%`}</small>`;
     b.onclick=()=>loadCase(j);L.appendChild(b)});
   let i=keep?meta.cases.findIndex(c=>c.name===keep):0;await loadCase(i<0?0:i);
   history.replaceState(null,"",`?d=${tag}`);

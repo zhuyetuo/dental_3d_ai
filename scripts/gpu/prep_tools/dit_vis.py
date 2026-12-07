@@ -56,11 +56,12 @@ def voxel(m, f, dev, gt):
     try:
         bt = {k: v[None] for k, v in vc.VoxDataset([f], False)[0].items()}
         p, n = vc.predict_points(m, vc.make_inputs(bt, dev))[0]
-        p = p.float()
-        return p, cf.chamfer(p, gt[:, :3])
+        p, n = p.float(), torch.nn.functional.normalize(n.float(), dim=1)
+        return p, n, cf.chamfer(p, gt[:, :3])
     except Exception as e:  # noqa: BLE001  对照失败不影响主图
         print("voxel fail", f.name, e)
-        return torch.zeros(0, 3, device=dev), float("nan")
+        z = torch.zeros(0, 3, device=dev)
+        return z, z, float("nan")
 
 
 def section3(ax, gt, a, b, axis, other):
@@ -104,7 +105,7 @@ def main():
     for g, f, name in cases:
         try:
             r = gen(dit, vae, st, f, dev)
-            r["vox"], r["vox_cd"] = voxel(vm, f, dev, r["gt"])
+            r["vox"], r["vox_n"], r["vox_cd"] = voxel(vm, f, dev, r["gt"])
             rows.append((g, name, r))
         except Exception as e:  # noqa: BLE001
             print("case fail", name, e)
@@ -114,9 +115,18 @@ def main():
     meta = [vv.export3d(wd, i, g, n, r) for i, (g, n, r) in enumerate(rows) if len(r["v"])]
     for m_, (_, _, r) in zip(meta, [x for x in rows if len(x[2]["v"])]):
         m_["vox_cd"] = None if r["vox_cd"] != r["vox_cd"] else round(r["vox_cd"], 4)
+        vx = r["vox"]
+        if len(vx):  # 体素模型的点也导出，3D 查看里作为第三栏对照
+            e = nn_dist(vx, r["gt"][:, :3])[0].sqrt().cpu().numpy()
+            e8 = np.clip(np.round(e / vv.ERR_MAX * 255), 0, 255).astype(np.uint8)
+            P = vx.cpu().numpy()
+            (wd / f"{m_['i']}_vox.bin").write_bytes(vv.q16(P).tobytes() + vv.q8(r["vox_n"].cpu().numpy()).tobytes()
+                                                    + e8.tobytes() + vv.radii(P).tobytes())
+            m_["n"]["vox"] = len(P)
     pc = np.array([x[0] for x in pool_cd if x[0] == x[0]])
     pool_stat = {"n": len(pc), "median": round(float(np.median(pc)), 4), "p90": round(float(np.quantile(pc, 0.9)), 4)} if len(pc) else None
     (wd / "cases.json").write_text(json.dumps({"epoch": ep, "err_max": vv.ERR_MAX, "rad_q": vv.RAD_Q, "pool": pool_stat,
+                                               "title": "扩散生成模型", "rec_label": "生成",
                                                "cases": meta}, ensure_ascii=False))
     if vv.VIEWER.exists():
         shutil.copy(vv.VIEWER, out.parent / "viewer3d.html")
