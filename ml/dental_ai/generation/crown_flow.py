@@ -184,6 +184,11 @@ N_CTX = N_PREP + N_NB + N_ANT
 PE_BANDS = 8
 # 形状编码器自己的频段数（12-06：8 段最高频周期 0.16 mm，表面出等高线状波纹 → 试 6 段）；梯度约束、颈缘加采样同样可开关
 VAE_PE = int(_os.environ.get("CROWN_FLOW_PE", "8"))
+CDROP = float(_os.environ.get("CROWN_FLOW_CDROP", "0"))
+ADROP = float(_os.environ.get("CROWN_FLOW_ADROP", "0"))
+GEO_W = float(_os.environ.get("CROWN_FLOW_GEO", "0"))
+GUIDE = float(_os.environ.get("CROWN_FLOW_GUIDE", "1"))
+AGUIDE = float(_os.environ.get("CROWN_FLOW_AGUIDE", "0"))
 GRAD_W = float(_os.environ.get("CROWN_FLOW_GRAD", "0"))
 N_MARGIN = int(_os.environ.get("CROWN_FLOW_MARGIN", "0"))
 # 解码器查询坐标只用前 QPE 个频段（0 = 和编码器一样）。12-07：8 段最高频周期 0.16 mm，侧面等高线状细纹练到平台也不消；
@@ -380,6 +385,13 @@ def build_vae(n_lat=256, d_lat=32, dim=384, heads=6, depth=6, rep=None, pe=None,
     return VAE()
 
 
+def null_cond(cp, ct, cm):
+    """无条件分支的输入：所有条件点遮掉（cond 里会留第 0 个，这里把它放到原点、类型 0，训练和采样一致）。"""
+    cp = cp.clone(); ct = ct.clone()
+    cp[:, 0] = 0; ct[:, 0] = 0
+    return cp, ct, cm.new_zeros(cm.shape)
+
+
 def build_dit(n_lat=256, d_lat=32, dim=512, heads=8, depth=12, n_cls=16):
     import torch
     import torch.nn as nn
@@ -441,13 +453,27 @@ def build_dit(n_lat=256, d_lat=32, dim=512, heads=8, depth=12, n_cls=16):
             return self.out(self.out_n(x) * (1 + s) + b_)
 
         @torch.no_grad()
-        def sample(self, cp, ct, cm, fdi, steps=32, gen=None):
+        def sample(self, cp, ct, cm, fdi, steps=32, gen=None, guide=None, aguide=None, temp=1.0):
+            """guide：整体条件引导 v = v_无 + w (v_有 - v_无)；aguide：对颌引导 v += a (v_有 - v_无对颌)。"""
+            guide = GUIDE if guide is None else guide
+            aguide = AGUIDE if aguide is None else aguide
             c, pad = self.cond(cp, ct, cm)
-            z = torch.randn((len(cp), n_lat, d_lat), device=cp.device, generator=gen)
+            if guide != 1:
+                cu, pu = self.cond(*null_cond(cp, ct, cm))
+            if aguide:
+                ca, pa = self.cond(cp, ct, cm & (ct != 2))
+            z = torch.randn((len(cp), n_lat, d_lat), device=cp.device, generator=gen) * temp
             ts = torch.linspace(0, 1, steps + 1, device=cp.device)
             for i in range(steps):
                 t = ts[i].expand(len(cp))
-                z = z + (ts[i + 1] - ts[i]) * self.forward(z, t, c, pad, fdi)
+                v = self.forward(z, t, c, pad, fdi)
+                v2 = v
+                if guide != 1:
+                    vu = self.forward(z, t, cu, pu, fdi)
+                    v2 = vu + guide * (v - vu)
+                if aguide:
+                    v2 = v2 + aguide * (v - self.forward(z, t, ca, pa, fdi))
+                z = z + (ts[i + 1] - ts[i]) * v2
             return z
 
     return DiT()
@@ -932,6 +958,11 @@ def train_dit(a):
     sch = _sched(opt, 2000, total)
     step, ep0, best = 0, 0, float("inf")
     last = Path(a.out).with_suffix(".last.pt")
+    if getattr(a, "init", "") and not (a.resume and last.exists()):
+        ck0 = torch.load(a.init, map_location=dev, weights_only=False)
+        dit.load_state_dict(ck0["state"]); ema.load_state_dict(ck0["state"])
+        a._init_stats = (ck0["lat_mu"].to(dev), ck0["lat_sd"].to(dev), ck0.get("baseline_cd"))
+        del ck0
     if a.resume and last.exists():
         ck = torch.load(last, map_location=dev, weights_only=False)
         dit.load_state_dict(ck["train_state"]); ema.load_state_dict(ck["state"]); opt.load_state_dict(ck["opt"])
@@ -939,12 +970,16 @@ def train_dit(a):
         step, ep0, best = ck["step"], ck["epoch"], ck.get("best", best)
         st = (ck["lat_mu"].to(dev), ck["lat_sd"].to(dev))
         base = ck.get("baseline_cd")
+    elif getattr(a, "_init_stats", None):
+        st, base = a._init_stats[:2], a._init_stats[2]
     else:
         st = latent_stats(vae, files, dev)
         base = baseline_voxel(vfiles, dev, a.max_val) if vfiles else None
     sv = Saver(a.out, a.snap_hours)
     print(json.dumps({"stage": "dit", "train": len(files), "params_M": round(sum(p.numel() for p in dit.parameters()) / 1e6, 2),
-                      "iters_per_epoch": len(dl), "resume_epoch": ep0, "baseline_voxel_cd": base}), flush=True)
+                      "iters_per_epoch": len(dl), "resume_epoch": ep0, "baseline_voxel_cd": base,
+                      "init": getattr(a, "init", ""), "cdrop": CDROP, "adrop": ADROP, "geo": GEO_W, "guide": GUIDE,
+                      "aguide": AGUIDE, "lr": a.lr}), flush=True)
     t0 = time.time()
     for ep in range(ep0 + 1, a.epochs + 1):
         agg = 0.0
@@ -956,10 +991,34 @@ def train_dit(a):
             z0 = torch.randn_like(z1)
             t = torch.sigmoid(torch.randn(len(z1), device=dev))  # logit-normal，中间时刻多练
             zt = (1 - t[:, None, None]) * z0 + t[:, None, None] * z1
+            cp_, ct_, cm_ = bt["ctx"], bt["ctx_t"], bt["ctx_m"]
+            if CDROP or ADROP:
+                u = torch.rand(len(cp_), device=dev)
+                cm_ = torch.where((u < ADROP)[:, None], cm_ & (ct_ != 2), cm_)
+                drop = u > 1 - CDROP
+                if drop.any():
+                    ncp, nct, ncm = null_cond(cp_, ct_, cm_)
+                    cp_ = torch.where(drop[:, None, None], ncp, cp_)
+                    ct_ = torch.where(drop[:, None], nct, ct_)
+                    cm_ = torch.where(drop[:, None], ncm, cm_)
             with torch.autocast("cuda", dtype=torch.bfloat16):
-                c, pad = dit.cond(bt["ctx"], bt["ctx_t"], bt["ctx_m"])
+                c, pad = dit.cond(cp_, ct_, cm_)
                 v = dit(zt, t, c, pad, bt["fdi"])
             loss = F.mse_loss(v.float(), z1 - z0)
+            lgeo = loss.new_zeros(())
+            if GEO_W > 0:
+                # 预测的终点潜变量 → 解码 → 真牙冠表面点（外表面 + 组织面）上的距离应为 0；咬合面（法向朝上）点权重 ×3；
+                # 只在 t 较大（接近成形）时有意义，按 t² 加权
+                x1 = (zt + (1 - t[:, None, None]) * v.float()) * st[1] + st[0]
+                ng = 2048
+                gi = torch.randint(0, bt["sdf_p"].shape[1], (len(x1), ng), device=dev)
+                gp = torch.gather(bt["sdf_p"], 1, gi[..., None].expand(-1, -1, 3))
+                gn = torch.gather(bt["sdf_n"], 1, gi[..., None].expand(-1, -1, 3))
+                with torch.autocast("cuda", dtype=torch.bfloat16):
+                    f_ = vae.query(vae.lat(x1), gp).float()
+                w_ = 1 + 2 * (gn[..., 1] > 0.6).float()
+                lgeo = (((f_.abs().clamp(max=1.0)) * w_).sum(1) / w_.sum(1) * t ** 2).mean()
+                loss = loss + GEO_W * lgeo
             opt.zero_grad(set_to_none=True)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(dit.parameters(), 1.0)
@@ -973,7 +1032,8 @@ def train_dit(a):
                 raise SystemExit("NaN")
             agg += loss.item()
             if it % 200 == 0:
-                print(json.dumps({"epoch": ep, "it": it, "fm": round(loss.item(), 4), "lr": round(sch.get_last_lr()[0], 7),
+                print(json.dumps({"epoch": ep, "it": it, "fm": round(loss.item(), 4), "geo": round(float(lgeo), 4),
+                                  "lr": round(sch.get_last_lr()[0], 7),
                                   "min": round((time.time() - t0) / 60, 1)}), flush=True)
         rec = {"epoch": ep, "fm": round(agg / len(dl), 4), "minutes": round((time.time() - t0) / 60, 1)}
         if vdl is not None and (ep % a.val_every == 0 or ep == a.epochs):
@@ -1063,6 +1123,7 @@ def main():
             t.add_argument("--vae", required=True)
             t.add_argument("--ema", type=float, default=0.999)
             t.add_argument("--val-every", type=int, default=2)
+            t.add_argument("--init", default="", help="从这个扩散模型存档起步（微调）")
     s = sub.add_parser("shell", help="算组织面边车缓存")
     s.add_argument("--cache", nargs="+", default=["data/vox_cache/train", "data/vox_cache/val", "data/vox_cache_bite/train",
                                                    "data/vox_cache_bite/val"])
