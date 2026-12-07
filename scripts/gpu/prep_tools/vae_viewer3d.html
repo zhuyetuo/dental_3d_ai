@@ -1,0 +1,172 @@
+<!doctype html>
+<html lang="zh"><head><meta charset="utf-8">
+<title>形状编码器 3D 查看</title>
+<style>
+:root{--bg:#eef0f2;--panel:#fff;--fg:#1f2933;--mute:#6b7680;--line:#d5dade;--acc:#2f6f8f;--accbg:#e3eff5}
+*{box-sizing:border-box}
+body{margin:0;font:13px/1.45 system-ui,"PingFang SC","Microsoft YaHei",sans-serif;background:var(--bg);color:var(--fg);height:100vh;display:flex;flex-direction:column}
+header{display:flex;flex-wrap:wrap;gap:10px 18px;align-items:center;padding:8px 14px;background:var(--panel);border-bottom:1px solid var(--line)}
+header h1{font-size:15px;margin:0 6px 0 0;font-weight:600}
+.grp{display:flex;gap:4px;align-items:center}
+.grp>span{color:var(--mute);margin-right:2px}
+button,select{font:inherit;border:1px solid var(--line);background:#fff;border-radius:5px;padding:3px 9px;cursor:pointer;color:var(--fg)}
+button.on{background:var(--accbg);border-color:var(--acc);color:var(--acc);font-weight:600}
+input[type=range]{width:120px}
+main{flex:1;display:flex;min-height:0}
+aside{width:250px;overflow:auto;background:var(--panel);border-right:1px solid var(--line);padding:8px}
+aside h3{font-size:12px;color:var(--mute);margin:10px 4px 4px;font-weight:600;letter-spacing:.04em}
+.case{display:block;width:100%;text-align:left;margin:2px 0;padding:5px 8px}
+.case small{color:var(--mute);display:block}
+.case.on small{color:var(--acc)}
+#wrap{flex:1;position:relative;min-width:0}
+canvas{width:100%;height:100%;display:block}
+.lbl{position:absolute;top:8px;font-weight:600;background:rgba(255,255,255,.8);padding:2px 8px;border-radius:4px;pointer-events:none}
+#info{position:absolute;left:10px;bottom:10px;background:rgba(255,255,255,.88);padding:6px 10px;border-radius:6px;max-width:60%}
+#legend{position:absolute;right:10px;bottom:10px;background:rgba(255,255,255,.88);padding:6px 10px;border-radius:6px}
+.bar{width:160px;height:10px;border-radius:3px;background:linear-gradient(90deg,#1f9a49,#f2d33a,#d22a1d)}
+.tick{display:flex;justify-content:space-between;color:var(--mute);font-size:11px}
+#help{color:var(--mute);font-size:12px}
+</style></head><body>
+<header>
+  <h1>形状编码器 · 3D 查看</h1>
+  <div class=grp><span>轮次</span><select id=ep></select></div>
+  <div class=grp><span>显示</span><button data-k=mode data-v=side class=on>并排</button><button data-k=mode data-v=overlay>叠在一起</button></div>
+  <div class=grp><span>颜色</span><button data-k=color data-v=plain class=on>原色</button><button data-k=color data-v=err>误差</button></div>
+  <div class=grp><label><input type=checkbox id=prep> 预备体</label></div>
+  <div class=grp><span>切开</span><select id=clipAx><option value=-1>不切</option><option value=0>左右方向切</option><option value=2>前后方向切</option><option value=1>水平切</option></select>
+    <input type=range id=clipPos min=-8 max=8 step=0.05 value=0><span id=clipVal>0.0 mm</span><button id=clipFlip title="换另一半">↔</button></div>
+  <div class=grp><span>点大小</span><input type=range id=psize min=0.3 max=2 step=0.05 value=0.75></div>
+  <div class=grp><span>视角</span><button data-view=top>咬合面</button><button data-view=s1>侧面</button><button data-view=s2>另一侧面</button><button data-view=bot>从下看</button></div>
+  <span id=help>左键拖动旋转 · 右键 / Shift 拖动平移 · 滚轮缩放 · 双击复位</span>
+</header>
+<main>
+  <aside id=list></aside>
+  <div id=wrap><canvas id=c></canvas>
+    <div class=lbl id=lblL style="left:10px">真牙冠</div><div class=lbl id=lblR style="left:calc(50% + 10px)">重建</div>
+    <div id=info></div>
+    <div id=legend hidden><div class=bar></div><div class=tick><span>0</span><span id=emid>0.2</span><span id=emax>≥0.4 mm</span></div>
+      <div style="font-size:11px;color:var(--mute);margin-top:3px">真牙冠上红 = 重建缺了这块<br>重建上红 = 偏离真牙冠</div></div>
+  </div>
+</main>
+<script>
+"use strict";
+const $=s=>document.querySelector(s);
+const cv=$("#c"), gl=cv.getContext("webgl",{antialias:true});
+const S={mode:"side",color:"plain",prep:false,clipAx:-1,clipPos:0,clipSign:1,psize:0.75,yaw:0.5,pitch:0.45,dist:36,tgt:[0,0,0]};
+let eps=[], cur=null, curCase=0, bufs={}, meta=null, base="";
+
+// ---------- GL ----------
+const VS=`attribute vec3 aP;attribute vec3 aN;attribute float aE;attribute float aR;
+uniform mat4 uMV,uPr;uniform float uSz,uSc;uniform vec4 uClip;
+varying vec3 vN;varying float vE,vC;
+void main(){vec3 p=aP/2000.0;vec4 m=uMV*vec4(p,1.0);gl_Position=uPr*m;
+gl_PointSize=max(1.5,uSz*aR*uSc/(-m.z));vN=mat3(uMV)*aN;vE=aE;vC=dot(uClip.xyz,p)+uClip.w;}`;
+const FS=`precision mediump float;varying vec3 vN;varying float vE,vC;
+uniform vec3 uCol;uniform float uErr,uClipOn;
+vec3 cmap(float t){return t<0.5?mix(vec3(.12,.60,.29),vec3(.95,.83,.23),t*2.0):mix(vec3(.95,.83,.23),vec3(.82,.16,.11),t*2.0-1.0);}
+void main(){if(uClipOn>0.5&&vC>0.0)discard;vec2 q=gl_PointCoord*2.0-1.0;float r=dot(q,q);if(r>1.0)discard;
+vec3 n=normalize(vN);if(n.z<0.0)n=-n;
+vec3 L=normalize(vec3(-0.35,0.5,1.0));vec3 H=normalize(L+vec3(0,0,1));
+float d=max(dot(n,L),0.0),s=pow(max(dot(n,H),0.0),40.0);
+vec3 c=uErr>0.5?cmap(vE):uCol;
+gl_FragColor=vec4(c*(0.25+0.7*d)+0.18*s,1.0);}`;
+function sh(t,s){const o=gl.createShader(t);gl.shaderSource(o,s);gl.compileShader(o);if(!gl.getShaderParameter(o,gl.COMPILE_STATUS))throw gl.getShaderInfoLog(o);return o}
+const pg=gl.createProgram();gl.attachShader(pg,sh(gl.VERTEX_SHADER,VS));gl.attachShader(pg,sh(gl.FRAGMENT_SHADER,FS));gl.linkProgram(pg);gl.useProgram(pg);
+const A={P:gl.getAttribLocation(pg,"aP"),N:gl.getAttribLocation(pg,"aN"),E:gl.getAttribLocation(pg,"aE"),R:gl.getAttribLocation(pg,"aR")};
+const U={};["uMV","uPr","uSz","uSc","uClip","uCol","uErr","uClipOn"].forEach(k=>U[k]=gl.getUniformLocation(pg,k));
+gl.enable(gl.DEPTH_TEST);
+
+function persp(f,a,n,fa){const t=1/Math.tan(f/2);return[t/a,0,0,0,0,t,0,0,0,0,(fa+n)/(n-fa),-1,0,0,2*fa*n/(n-fa),0]}
+function sub(a,b){return[a[0]-b[0],a[1]-b[1],a[2]-b[2]]}
+function cross(a,b){return[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]]}
+function nz(a){const l=Math.hypot(...a);return a.map(x=>x/l)}
+function dot(a,b){return a[0]*b[0]+a[1]*b[1]+a[2]*b[2]}
+function cam(){const cp=Math.cos(S.pitch);const d=[cp*Math.sin(S.yaw),Math.sin(S.pitch),cp*Math.cos(S.yaw)];
+  const eye=S.tgt.map((t,i)=>t+S.dist*d[i]);const z=nz(sub(eye,S.tgt));
+  let up=Math.abs(z[1])>0.999?[0,0,-Math.sign(z[1])]:[0,1,0];const x=nz(cross(up,z)),y=cross(z,x);
+  return{x,y,z,m:[x[0],y[0],z[0],0,x[1],y[1],z[1],0,x[2],y[2],z[2],0,-dot(x,eye),-dot(y,eye),-dot(z,eye),1]}}
+
+function mkBuf(ab,n){const b=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,b);gl.bufferData(gl.ARRAY_BUFFER,ab,gl.STATIC_DRAW);return{b,n}}
+function drawSet(o,col,useErr){if(!o)return;gl.bindBuffer(gl.ARRAY_BUFFER,o.b);gl.uniform1f(U.uSz,S.psize*2*255*(meta.rad_q||0.004));
+  gl.enableVertexAttribArray(A.P);gl.vertexAttribPointer(A.P,3,gl.SHORT,false,6,0);
+  gl.enableVertexAttribArray(A.N);gl.vertexAttribPointer(A.N,3,gl.BYTE,true,3,o.n*6);
+  gl.enableVertexAttribArray(A.E);gl.vertexAttribPointer(A.E,1,gl.UNSIGNED_BYTE,true,1,o.n*9);gl.enableVertexAttribArray(A.R);gl.vertexAttribPointer(A.R,1,gl.UNSIGNED_BYTE,true,1,o.n*10);
+  gl.uniform3fv(U.uCol,col);gl.uniform1f(U.uErr,useErr?1:0);gl.drawArrays(gl.POINTS,0,o.n)}
+
+const IVORY=[.92,.88,.80],BLUE=[.55,.70,.88],PREP=[.62,.62,.66];
+function draw(){
+  const dpr=window.devicePixelRatio||1,W=cv.clientWidth*dpr,H=cv.clientHeight*dpr;
+  if(cv.width!==W||cv.height!==H){cv.width=W;cv.height=H}
+  gl.clearColor(.93,.94,.95,1);gl.viewport(0,0,W,H);gl.disable(gl.SCISSOR_TEST);gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
+  const c=cam(),side=S.mode==="side",vw=side?W/2:W,fov=30*Math.PI/180;
+  gl.uniformMatrix4fv(U.uMV,false,c.m);gl.uniformMatrix4fv(U.uPr,false,persp(fov,vw/H,1,200));
+  gl.uniform1f(U.uSc,H/(2*Math.tan(fov/2)));
+  const cl=[0,0,0,0];if(S.clipAx>=0){cl[S.clipAx]=S.clipSign;cl[3]=-S.clipSign*S.clipPos}
+  gl.uniform4fv(U.uClip,cl);gl.uniform1f(U.uClipOn,S.clipAx>=0?1:0);
+  const err=S.color==="err";
+  const vp=(x,w,fn)=>{gl.enable(gl.SCISSOR_TEST);gl.viewport(x,0,w,H);gl.scissor(x,0,w,H);fn()};
+  if(side){
+    vp(0,vw,()=>{drawSet(bufs.gt,IVORY,err);if(S.prep)drawSet(bufs.prep,PREP,false)});
+    vp(vw,vw,()=>{drawSet(bufs.rec,IVORY,err);if(S.prep)drawSet(bufs.prep,PREP,false)});
+  }else{vp(0,W,()=>{drawSet(bufs.gt,BLUE,err);drawSet(bufs.rec,IVORY,err);if(S.prep)drawSet(bufs.prep,PREP,false)})}
+  $("#lblR").hidden=!side;$("#lblL").textContent=side?"真牙冠":"蓝 = 真牙冠 · 米色 = 重建（哪个露在外面就是哪个更鼓）";
+  $("#legend").hidden=!err;
+}
+let raf=0;const redraw=()=>{if(!raf)raf=requestAnimationFrame(()=>{raf=0;draw()})};
+addEventListener("resize",redraw);
+
+// ---------- 交互 ----------
+let drag=null;
+cv.addEventListener("contextmenu",e=>e.preventDefault());
+cv.addEventListener("mousedown",e=>{drag={x:e.clientX,y:e.clientY,pan:e.button===2||e.shiftKey}});
+addEventListener("mouseup",()=>drag=null);
+addEventListener("mousemove",e=>{if(!drag)return;const dx=e.clientX-drag.x,dy=e.clientY-drag.y;drag.x=e.clientX;drag.y=e.clientY;
+  if(drag.pan){const c=cam(),k=S.dist*0.0018;S.tgt=S.tgt.map((t,i)=>t-c.x[i]*dx*k+c.y[i]*dy*k)}
+  else{S.yaw-=dx*0.008;S.pitch=Math.max(-1.55,Math.min(1.55,S.pitch+dy*0.008))}redraw()});
+cv.addEventListener("wheel",e=>{e.preventDefault();S.dist=Math.max(4,Math.min(80,S.dist*Math.exp(e.deltaY*0.0012)));redraw()},{passive:false});
+cv.addEventListener("dblclick",()=>{Object.assign(S,{yaw:0.5,pitch:0.45,dist:36,tgt:[0,0,0]});redraw()});
+document.querySelectorAll("button[data-k]").forEach(b=>b.onclick=()=>{S[b.dataset.k]=b.dataset.v;
+  document.querySelectorAll(`button[data-k=${b.dataset.k}]`).forEach(x=>x.classList.toggle("on",x===b));redraw()});
+const VIEWS={top:[0,1.55],s1:[0,0],s2:[Math.PI/2,0],bot:[0,-1.55]};
+document.querySelectorAll("button[data-view]").forEach(b=>b.onclick=()=>{[S.yaw,S.pitch]=VIEWS[b.dataset.view];S.tgt=[0,0,0];redraw()});
+$("#prep").onchange=e=>{S.prep=e.target.checked;redraw()};
+$("#clipAx").onchange=e=>{S.clipAx=+e.target.value;redraw()};
+$("#clipPos").oninput=e=>{S.clipPos=+e.target.value;$("#clipVal").textContent=S.clipPos.toFixed(1)+" mm";redraw()};
+$("#clipFlip").onclick=()=>{S.clipSign*=-1;redraw()};
+$("#psize").oninput=e=>{S.psize=+e.target.value;redraw()};
+
+// ---------- 数据 ----------
+async function loadCase(i){
+  curCase=i;const c=meta.cases[i];
+  const get=async k=>{if(!c.n[k])return null;const r=await fetch(`${base}/${c.i}_${k}.bin`);if(!r.ok)return null;return mkBuf(await r.arrayBuffer(),c.n[k])};
+  Object.values(bufs).forEach(o=>o&&gl.deleteBuffer(o.b));
+  bufs={gt:await get("gt"),rec:await get("rec"),prep:await get("prep")};
+  document.querySelectorAll(".case").forEach((b,j)=>b.classList.toggle("on",j===i));
+  const f=x=>x==null?"—":x.toFixed(3);
+  $("#info").innerHTML=`<b>【${c.group}】${c.name}</b> · 第 ${meta.epoch} 轮<br>平均误差 ${f(c.cd)} mm · 90% 的点 &lt; ${f(c.p90)} mm · 真牙冠上重建缺失（&gt;0.3 mm）${(c.hole*100).toFixed(1)}%`+
+    (meta.pool?`<br><span style="color:var(--mute)">筛查池 ${meta.pool.n} 颗：中位 ${f(meta.pool.median)} / 90% 分位 ${f(meta.pool.p90)} mm</span>`:"");
+  redraw();
+}
+async function loadEpoch(tag){
+  const keep=meta&&meta.cases[curCase]?meta.cases[curCase].name:null;
+  base=`${tag}_3d`;meta=await (await fetch(`${base}/cases.json`)).json();
+  $("#emid").textContent=(meta.err_max/2).toFixed(2);$("#emax").textContent=`≥${meta.err_max} mm`;
+  const L=$("#list");L.innerHTML="";let g="";
+  meta.cases.forEach((c,j)=>{if(c.group!==g){g=c.group;L.insertAdjacentHTML("beforeend",`<h3>${g}</h3>`)}
+    const b=document.createElement("button");b.className="case";b.innerHTML=`${c.name}<small>误差 ${c.cd.toFixed(3)} mm · 缺失 ${(c.hole*100).toFixed(1)}%</small>`;
+    b.onclick=()=>loadCase(j);L.appendChild(b)});
+  let i=keep?meta.cases.findIndex(c=>c.name===keep):0;await loadCase(i<0?0:i);
+  history.replaceState(null,"",`?d=${tag}`);
+}
+(async()=>{
+  let tags=[];
+  try{const v=await (await fetch("../vis.json",{cache:"no-store"})).json();tags=v.filter(x=>x.ok).map(x=>[x.tag,x.epoch])}catch(e){}
+  const ok=(await Promise.all(tags.map(async([t,e])=>{try{const r=await fetch(`${t}_3d/cases.json`,{method:"HEAD"});return r.ok?[t,e]:null}catch(_){return null}}))).filter(Boolean);
+  const want=new URLSearchParams(location.search).get("d");
+  if(want&&!ok.some(x=>x[0]===want))ok.push([want,want]);
+  if(!ok.length){$("#info").textContent="还没有 3D 数据（下一次出效果图后就有）";return}
+  const sel=$("#ep");ok.slice().reverse().forEach(([t,e])=>sel.insertAdjacentHTML("beforeend",`<option value="${t}">第 ${e} 轮</option>`));
+  sel.value=want||ok[ok.length-1][0];sel.onchange=()=>loadEpoch(sel.value);
+  await loadEpoch(sel.value);
+})();
+</script></body></html>
