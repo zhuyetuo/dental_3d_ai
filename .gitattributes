@@ -1,0 +1,2 @@
+models/generation/voxel_crown_multi.pt filter=lfs diff=lfs merge=lfs -text
+models/teethsplineseg/finetuned_aug.ckpt filter=lfs diff=lfs merge=lfs -text
