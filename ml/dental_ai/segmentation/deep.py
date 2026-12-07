@@ -162,7 +162,7 @@ def build_cache(scans, out_dir: Path, workers: int = 4, simulate_missing: int = 
 
 def train(cache: Path, out: Path, epochs: int = 60, n_points: int = 8000, batch_size: int = 8, lr: float = 1e-3,
           val_fraction: float = 0.05, device: str | None = None, max_scans: int | None = None, init: Path | None = None,
-          arch: str | None = None) -> dict:
+          arch: str | None = None, save_last: Path | None = None) -> dict:
     torch = _torch()
     device = device or ("cuda" if torch.cuda.is_available() else "cpu")
     files = sorted(cache.glob("*.npz"))[:max_scans]
@@ -240,6 +240,9 @@ def train(cache: Path, out: Path, epochs: int = 60, n_points: int = 8000, batch_
             best = acc
             out.parent.mkdir(parents=True, exist_ok=True)
             torch.save({"state_dict": model.state_dict(), "stats": stats, "n_points": n_points, "history": history, "arch": arch}, out)
+    if save_last:  # 不管验证集，最后一轮的权重另存一份（验证集的点准确率和要看的指标不一致时用，如真实缺牙检出率）
+        save_last.parent.mkdir(parents=True, exist_ok=True)
+        torch.save({"state_dict": model.state_dict(), "stats": stats, "n_points": n_points, "history": history, "arch": arch}, save_last)
     return {"best_val_point_acc": best, "epochs": epochs, "train_scans": len(train_files), "val_scans": len(val_files), "arch": arch, "device": device}
 
 
@@ -321,6 +324,7 @@ def main() -> None:
     t.add_argument("--arch", choices=["dgcnn", "dgcnn_attn"], help="网络结构（默认 dgcnn；接着训练时跟着原模型）")
     t.add_argument("--init", type=Path, help="从已有权重接着训练（可以和 --out 是同一个文件：只有验证集上更好才覆盖）；建议同时把 --lr 调小，如 3e-4")
     t.add_argument("--out", type=Path, required=True)
+    t.add_argument("--save-last", type=Path, help="最后一轮的权重另存到这里（不管验证集好不好）")
     q = sub.add_parser("predict")
     q.add_argument("--model", type=Path, required=True)
     q.add_argument("--data-dir", type=Path, required=True)
@@ -337,7 +341,7 @@ def main() -> None:
         print(f"预处理 {len(scans)} 个扫描", flush=True)
         print(f"完成 {build_cache(scans, args.out, args.workers, args.simulate_missing, args.simulate_closed)} 个", flush=True)
     elif args.cmd == "train":
-        info = train(args.cache, args.out, args.epochs, args.n_points, args.batch_size, args.lr, device=args.device, max_scans=args.max_scans, init=args.init, arch=args.arch)
+        info = train(args.cache, args.out, args.epochs, args.n_points, args.batch_size, args.lr, device=args.device, max_scans=args.max_scans, init=args.init, arch=args.arch, save_last=args.save_last)
         print(json.dumps(info, ensure_ascii=False))
     else:
         seg = DeepSegmenter(args.model, device=args.device)

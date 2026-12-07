@@ -1,0 +1,75 @@
+{
+  "tooth": 26,
+  "method": "Original CAD coordinates, no post-hoc alignment. CAD only loaded during evaluation.",
+  "limits": [
+    "The scan-only contour is experimental and has not been reviewed by a technician.",
+    "The CAD curve is CrownBottom; its distance to a scan-derived prep edge is a comparison, not a prep-label error.",
+    "This is one case. Contact proxies on cases assigned to the wrong tooth are not clinically interpretable."
+  ],
+  "runs": [
+    {
+      "run": "automatic",
+      "generated": true,
+      "watertight": true,
+      "positional_offset_mm": 18.51353344367731,
+      "ref_surface_mean_mm": 13.673504155888484,
+      "ref_surface_p95_mm": 17.619380059103484,
+      "ref_chamfer_l1_mm": 13.912214769113906,
+      "fscore_0_3": 0.0,
+      "prep_edge_vs_reference_crown_edge": {
+        "median": 14.198508454779121,
+        "p95": 20.603026027500718
+      },
+      "prep_edge_center_offset_mm": 18.701040541798218,
+      "occlusal_clearance_proxy_mm": -0.7030525140612176,
+      "occlusal_contact_area_proxy_mm2": 119.50073638428002,
+      "warnings": [
+        "21 的宽度约为正常的 1.8 倍，可能是两颗牙连成了一块",
+        "原编号沿牙弓顺序有冲突，自动纠错要改 8 颗牙，改动太大，没有自动修改，请人工检查编号"
+      ]
+    },
+    {
+      "run": "label_corrected",
+      "generated": true,
+      "watertight": true,
+      "positional_offset_mm": 1.6276272088959873,
+      "ref_surface_mean_mm": 0.6436119028858932,
+      "ref_surface_p95_mm": 2.2925211280448035,
+      "ref_chamfer_l1_mm": 0.900199389212849,
+      "fscore_0_3": 0.2646003356995624,
+      "prep_edge_vs_reference_crown_edge": {
+        "median": 7.771193664338441,
+        "p95": 9.528780819993981
+      },
+      "prep_edge_center_offset_mm": 8.287695039702886,
+      "occlusal_clearance_proxy_mm": 0.06713611927646787,
+      "occlusal_contact_area_proxy_mm2": 1.9580547517541216,
+      "warnings": [
+        "11 位于中线的另一侧，可能左右标反",
+        "26 的颈缘线不清晰（置信度 0.26），请人工确认",
+        "与 25 的邻接距离 -0.38 mm，未达到目标 -0.03 mm",
+        "与 27 的邻接距离 -0.39 mm，未达到目标 -0.03 mm"
+      ]
+    },
+    {
+      "run": "margin_corrected",
+      "generated": true,
+      "watertight": true,
+      "positional_offset_mm": 0.4776164923260387,
+      "ref_surface_mean_mm": 0.6383273522538333,
+      "ref_surface_p95_mm": 1.822832652714848,
+      "ref_chamfer_l1_mm": 0.8483573427012039,
+      "fscore_0_3": 0.2480117276212399,
+      "prep_edge_vs_reference_crown_edge": {
+        "median": 3.763166763657554,
+        "p95": 5.318922461598384
+      },
+      "prep_edge_center_offset_mm": 4.186930661743654,
+      "occlusal_clearance_proxy_mm": 0.16952565140081696,
+      "occlusal_contact_area_proxy_mm2": 0.3471834040515858,
+      "warnings": [
+        "11 位于中线的另一侧，可能左右标反"
+      ]
+    }
+  ]
+}

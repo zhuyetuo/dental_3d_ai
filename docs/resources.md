@@ -61,6 +61,22 @@
 4. **申请 Zenodo 11392406**：1060 对正畸牙列带分割标注，针对困难牙列分割；需要签协议。
 5. **颈缘线接入流程**：用 Cegep 的备牙口扫先目视检查，再决定怎么从整颌口扫里裁出预备体。
 
+## 六、DITTO 数据平台盘点（2026-11-19）
+
+[ditto.ing.unimore.it](https://ditto.ing.unimore.it/) 是摩德纳大学 AImageLab（F. Bolelli、C. Grana 团队）的数据集平台，Bite2Text、Bits2Bites 都是从这里下的。
+下载都要注册账号；牙科数据集的许可都是 CC BY-NC-SA 或类似的非商业许可。逐个判断：
+
+| 数据集 | 内容 | 对本项目 |
+|---|---|---|
+| **[IOP-Compass](https://ditto.ing.unimore.it/iop-compass/)**（MICCAI 2026 卫星会议，[代码](https://github.com/AImageLab-zip/IOP-Compass)） | 1000 位病人 × 5 个标准视角 = 5000 张口内照片，**每颗牙都有专家核对过的 FDI 实例掩码**；按病人划分的固定训练 / 测试集。**照片就是 Bite2Text 的那 1000 位病人** | **最值得要。** 和手上的 Bite2Text 口扫是同一批病人，可以直接拿照片里“看到了哪些牙号”和 3D 分割对照，做“照片核对缺牙”（想法清单）。注意：照片标注的牙号是看到的牙，不一定等于报告写的缺牙，正好可以用来清理 286 颗真实缺牙真值里的噪声（报告写缺 46、口扫上却有一颗牙的情况）。数据要注册下载；它的 Mask R-CNN / 视角分类器权重要发邮件找 Bolelli 要；SegmentAnyTooth 的代码 MIT，权重另外发邮件要（非商业） |
+| ToothFairy4（ODIN 2026） | 625 个 CBCT + 意大利语 / 英语临床报告（牙列、骨质、解剖风险） | CBCT，本项目暂不用；以后做种植规划时再看 |
+| ToothFairy / 2 / 3、Pulpy3D、Maxillo | CBCT 分割（牙、颌骨、下牙槽神经管、牙髓等） | 同上，不在当前范围 |
+| Bits2Bites | 200 对咬合对齐的上下颌口扫 + 咬合分类 | 已下载（见第四节） |
+| Bite2Text | 1000 例口扫 + 照片 + 报告 | 已下载、已在用（真实缺牙测试、伪标签） |
+| BarBeR、ResiDual、ReportX、TesticulUS、CALHippo | 条码、药瓶检测、脑肿瘤 MRI、睾丸超声、海马细胞 | 和牙科无关 |
+
+**要做的事（需要用户本人）**：在 DITTO 注册账号下载 IOP-Compass；如果想用现成的照片分割模型，发邮件给 federico.bolelli@unimore.it 要 Mask R-CNN 权重（不要权重也行：有了掩码可以自己训一个照片牙齿分割模型）。
+
 ## 数据管理的注意事项
 
 - 同一批病例会出现在多个数据集里（如 `public-datasets` 和 `teethPreparationData` 有 2 个病例重复，本项目按患者编号把它们留在训练集）。新数据进来先按患者去重，再划分测试集。

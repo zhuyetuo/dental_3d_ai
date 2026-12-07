@@ -1,0 +1,12 @@
+{
+  "cases": [
+    {
+      "title": "上颌测试例",
+      "src": "assets/cases/segmentation-1"
+    },
+    {
+      "title": "下颌测试例",
+      "src": "assets/cases/segmentation-2"
+    }
+  ]
+}

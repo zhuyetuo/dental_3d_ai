@@ -321,13 +321,14 @@ def main() -> None:
     b.add_argument("--conv", type=Path, required=True, help="pilot 得出的约定（每个牙位的 mir、zf、yaw）")
     b.add_argument("--max-score", type=float, default=0.35)
     b.add_argument("--only-pos", type=int)
+    b.add_argument("--n-cand", type=int, default=6, help="每颗牙试几颗同牙位的库牙")
     args = p.parse_args()
     if args.cmd == "pilot":
         out = pilot(args.bank, args.data, args.n, only_pos=args.only_pos)
         if args.out:
             args.out.write_text(json.dumps(out, ensure_ascii=False, indent=1))
     else:
-        build(args.bank, args.data, conventions(json.loads(args.conv.read_text())), max_score=args.max_score, only_pos=args.only_pos)
+        build(args.bank, args.data, conventions(json.loads(args.conv.read_text())), max_score=args.max_score, only_pos=args.only_pos, n_cand=args.n_cand)
 
 
 def conventions(pilot_out: dict) -> dict:

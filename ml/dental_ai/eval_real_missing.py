@@ -245,6 +245,7 @@ def main() -> None:
     r.add_argument("--controls", type=int, default=80, help="报告完全没提缺牙的对照颌数")
     r.add_argument("--limit", type=int)
     r.add_argument("--pred-dir", help="外部模型的分割结果（FDI json）；网格读同级 mesh/ 目录里导出的 OBJ")
+    r.add_argument("--split", help="只评这一半病人：<split.json>:<train|test>（伪标签训练用训练半，评估只看测试半）")
     args = p.parse_args()
     if args.cmd == "extract":
         truth = extract(args.zip)
@@ -255,7 +256,12 @@ def main() -> None:
                           "primary_in_place": sum(len(v["primary_in_place"]) for v in with_m.values()),
                           "by_position": dict(sorted(Counter(t % 10 for v in with_m.values() for t in v["missing"]).items()))}))
     else:
-        run(args.zip, json.loads(args.truth.read_text()), args.model, args.out, args.workers, not args.no_orient, args.controls, args.limit, pred_dir=args.pred_dir)
+        truth = json.loads(args.truth.read_text())
+        if args.split:
+            path, part = args.split.rsplit(":", 1)
+            keep = set(json.loads(Path(path).read_text())[part])
+            truth = {k: v for k, v in truth.items() if k in keep}
+        run(args.zip, truth, args.model, args.out, args.workers, not args.no_orient, args.controls, args.limit, pred_dir=args.pred_dir)
 
 
 if __name__ == "__main__":

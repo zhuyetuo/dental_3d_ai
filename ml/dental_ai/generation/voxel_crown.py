@@ -375,6 +375,14 @@ def load(path: Path, device="cuda"):
     import torch
 
     ck = torch.load(path, map_location=device, weights_only=False)
+    if ck.get("arch") == "plus":  # 加强版（voxel_crown_plus：线上模型 + 距离场 / 注意力 / 牙位）
+        from .voxel_crown_plus import load_plus
+
+        return load_plus(ck, device)
+    if ck.get("arch") == "crown_flow":  # 潜空间流匹配（crown_flow），包成体素模型的接口
+        from .crown_flow import load_flow
+
+        return load_flow(ck, device)
     m = build_model(ck.get("f0", 32)).to(device)
     m.load_state_dict(ck["state"], strict=False)  # 旧模型没有多尺度头
     return m.eval()
@@ -1034,6 +1042,8 @@ class VoxelRefinedGenerator:
             ant = ant[rng.choice(len(ant), min(len(ant), 15000), replace=False)]
         ctx4 = np.concatenate([np.c_[nb - c, np.ones(len(nb))], np.c_[ant - c, np.full(len(ant), 2.0)]])
         bt = {"prep": torch.tensor(pp - c, dtype=torch.float32)[None], "ctx": torch.tensor(ctx4, dtype=torch.float32)[None]}
+        if hasattr(self._model, "set_fdi"):  # 加强版按牙位调制
+            self._model.set_fdi(target.fdi)
         p, pn = predict_points(self._model, make_inputs(bt, "cuda"))[0]
         p, pn = p.float().cpu().numpy() + c, pn.float().cpu().numpy()
         if os.environ.get("VOXEL_DUMP"):  # 调试：存下输入、输出（数据坐标）

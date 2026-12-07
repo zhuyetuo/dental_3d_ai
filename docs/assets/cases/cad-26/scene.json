@@ -1,0 +1,63 @@
+{
+  "kind": "cad",
+  "title": "CAD 26 号冠 · 三组对照",
+  "unit": "mm",
+  "display_transform": {
+    "center": [
+      15.113222122192383,
+      18.36972427368164,
+      13.264719009399414
+    ],
+    "basis": [
+      [
+        1,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        1
+      ],
+      [
+        0,
+        -1,
+        0
+      ]
+    ]
+  },
+  "default": "margin_corrected",
+  "parts": [
+    {
+      "name": "context",
+      "verts": 12593,
+      "faces": 23999
+    },
+    {
+      "name": "antagonist",
+      "verts": 12788,
+      "faces": 23999
+    },
+    {
+      "name": "reference",
+      "verts": 7002,
+      "faces": 14000
+    },
+    {
+      "name": "automatic",
+      "verts": 7002,
+      "faces": 14000
+    },
+    {
+      "name": "label_corrected",
+      "verts": 7003,
+      "faces": 14000
+    },
+    {
+      "name": "margin_corrected",
+      "verts": 7002,
+      "faces": 13999
+    }
+  ],
+  "display_only": "Reduced geometry; metrics use the original meshes. Millimetres."
+}
