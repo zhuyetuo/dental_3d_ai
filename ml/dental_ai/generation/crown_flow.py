@@ -196,6 +196,18 @@ N_MARGIN = int(_os.environ.get("CROWN_FLOW_MARGIN", "0"))
 VAE_QPE = int(_os.environ.get("CROWN_FLOW_QPE", "0"))
 # 颈缘碎片清理边车目录（每例一个 .npy 保留掩码，没有文件就全留）；空 = 不清理
 CLEAN_DIR = _os.environ.get("CROWN_FLOW_CLEAN", "")
+# 12-08：线上体素模型的预测当额外条件（类型 3）。体素模型咬合面位置准（0.10 mm），扩散模型表面干净，取两边长处。
+# N_VOXC：每例取多少个体素预测点（0 = 不用，行为和以前一样）；VDROP：训练时按概率只丢这路条件（也可用于引导）；
+# VOXC_NOISE：训练时给体素预测点加的抖动（mm，整体平移 + 逐点），体素模型在训练集上练过、比验证集准，免得扩散模型照抄。
+N_VOXC = int(_os.environ.get("CROWN_FLOW_VOXC", "0"))
+VDROP = float(_os.environ.get("CROWN_FLOW_VDROP", "0"))
+VOXC_NOISE = float(_os.environ.get("CROWN_FLOW_VOXC_NOISE", "0"))
+
+
+def vox_pred_path(f) -> Path:
+    """缓存 npz 对应的体素模型预测（data/vox_cache/train/x.npz → data/vox_pred/vox_cache/train/x.npy）。"""
+    f = Path(f)
+    return f.parent.parent.parent / "vox_pred" / f.parent.parent.name / f.parent.name / (f.stem + ".npy")
 
 
 def clean_path(f) -> Path:
@@ -267,6 +279,14 @@ class FlowDS:
         pp, pm = _pick(rng, _quant(inbox(prep - c)), N_PREP)
         nb, nm = _pick(rng, _quant(inbox(ctx[ct == 0] - c)), N_NB)
         an, am = _pick(rng, _quant(inbox(ctx[ct == 1] - c)), N_ANT)
+        cps, cts, cms = [pp, nb, an], [np.zeros(N_PREP), np.ones(N_NB), np.full(N_ANT, 2)], [pm, nm, am]
+        if N_VOXC:
+            vf = vox_pred_path(self.files[i])
+            vp = np.load(vf)[:, :3].astype(np.float32) - c if vf.exists() else np.zeros((0, 3), np.float32)
+            if self.train and VOXC_NOISE and len(vp):
+                vp = vp + rng.normal(0, VOXC_NOISE, 3) + rng.normal(0, VOXC_NOISE / 2, vp.shape)
+            vx, vm = _pick(rng, inbox(vp), N_VOXC)
+            cps.append(vx); cts.append(np.full(N_VOXC, 3)); cms.append(vm)
         t = lambda a, dt=np.float32: torch.from_numpy(np.ascontiguousarray(a, dtype=dt))  # noqa: E731
         ps = inbox(prep - c)
         ps = ps[rng.choice(len(ps), N_PREP_S, replace=len(ps) < N_PREP_S)] if len(ps) else np.zeros((N_PREP_S, 3))
@@ -283,9 +303,9 @@ class FlowDS:
         else:
             ep_, en_, sp_, sn_ = cr[e], cn[e], cr[s], cn[s]
         return {"enc_p": t(ep_), "enc_n": t(en_), "sdf_p": t(sp_), "sdf_n": t(sn_), "prep_s": t(ps),
-                "ctx": t(np.concatenate([pp, nb, an])),
-                "ctx_t": t(np.r_[np.zeros(N_PREP), np.ones(N_NB), np.full(N_ANT, 2)], np.int64),
-                "ctx_m": t(np.r_[pm, nm, am], np.bool_),
+                "ctx": t(np.concatenate(cps)),
+                "ctx_t": t(np.concatenate(cts), np.int64),
+                "ctx_m": t(np.concatenate(cms), np.bool_),
                 "fdi": torch.tensor(fdi_to_class(int(z["fdi"]) if "fdi" in z.files else 16)),
                 "gt": t(np.concatenate([cr, cn], 1)[rng.choice(len(cr), 20000, replace=len(cr) < 20000)])}
 
@@ -392,9 +412,27 @@ def null_cond(cp, ct, cm):
     return cp, ct, cm.new_zeros(cm.shape)
 
 
-def build_dit(n_lat=256, d_lat=32, dim=512, heads=8, depth=12, n_cls=16):
+def load_dit_state(dit, state):
+    """读扩散模型参数；老存档只有 3 种条件类型、新模型有 4 种（加了体素预测）时，第 4 种用前 3 种的平均起步。"""
+    w = dit.typ.weight
+    if state["typ.weight"].shape[0] < w.shape[0]:
+        state = dict(state)
+        old = state["typ.weight"]
+        state["typ.weight"] = torch_cat_rows(old, old.mean(0, keepdim=True).expand(w.shape[0] - old.shape[0], -1))
+    dit.load_state_dict(state)
+
+
+def torch_cat_rows(a, b):
+    import torch
+
+    return torch.cat([a, b.to(a)], 0)
+
+
+def build_dit(n_lat=256, d_lat=32, dim=512, heads=8, depth=12, n_cls=16, n_typ=None):
     import torch
     import torch.nn as nn
+
+    n_typ = (4 if N_VOXC else 3) if n_typ is None else n_typ
 
     class Block(nn.Module):
         def __init__(self):
@@ -421,7 +459,7 @@ def build_dit(n_lat=256, d_lat=32, dim=512, heads=8, depth=12, n_cls=16):
             super().__init__()
             self.inp = nn.Linear(d_lat, dim)
             self.pos = nn.Parameter(torch.randn(1, n_lat, dim) * 0.02)
-            self.typ = nn.Embedding(3, dim)
+            self.typ = nn.Embedding(n_typ, dim)
             self.cin = nn.Sequential(nn.Linear(PE_DIM, dim), nn.GELU(), nn.Linear(dim, dim))
             self.cenc = nn.TransformerEncoder(nn.TransformerEncoderLayer(dim, heads, 2 * dim, 0.0, "gelu", batch_first=True, norm_first=True), 2)
             self.cls = nn.Embedding(n_cls, dim)
@@ -960,7 +998,7 @@ def train_dit(a):
     last = Path(a.out).with_suffix(".last.pt")
     if getattr(a, "init", "") and not (a.resume and last.exists()):
         ck0 = torch.load(a.init, map_location=dev, weights_only=False)
-        dit.load_state_dict(ck0["state"]); ema.load_state_dict(ck0["state"])
+        load_dit_state(dit, ck0["state"]); load_dit_state(ema, ck0["state"])
         a._init_stats = (ck0["lat_mu"].to(dev), ck0["lat_sd"].to(dev), ck0.get("baseline_cd"))
         del ck0
     if a.resume and last.exists():
@@ -979,7 +1017,7 @@ def train_dit(a):
     print(json.dumps({"stage": "dit", "train": len(files), "params_M": round(sum(p.numel() for p in dit.parameters()) / 1e6, 2),
                       "iters_per_epoch": len(dl), "resume_epoch": ep0, "baseline_voxel_cd": base,
                       "init": getattr(a, "init", ""), "cdrop": CDROP, "adrop": ADROP, "geo": GEO_W, "guide": GUIDE,
-                      "aguide": AGUIDE, "lr": a.lr}), flush=True)
+                      "aguide": AGUIDE, "voxc": N_VOXC, "vdrop": VDROP, "voxc_noise": VOXC_NOISE, "lr": a.lr}), flush=True)
     t0 = time.time()
     for ep in range(ep0 + 1, a.epochs + 1):
         agg = 0.0
@@ -992,6 +1030,8 @@ def train_dit(a):
             t = torch.sigmoid(torch.randn(len(z1), device=dev))  # logit-normal，中间时刻多练
             zt = (1 - t[:, None, None]) * z0 + t[:, None, None] * z1
             cp_, ct_, cm_ = bt["ctx"], bt["ctx_t"], bt["ctx_m"]
+            if VDROP:
+                cm_ = torch.where((torch.rand(len(cp_), device=dev) < VDROP)[:, None], cm_ & (ct_ != 3), cm_)
             if CDROP or ADROP:
                 u = torch.rand(len(cp_), device=dev)
                 cm_ = torch.where((u < ADROP)[:, None], cm_ & (ct_ != 2), cm_)
@@ -1045,7 +1085,8 @@ def train_dit(a):
         best = min(best, score)
         sv.save({"arch": "crown_flow", "state": ema.state_dict(), "train_state": dit.state_dict(), "opt": opt.state_dict(),
                  "sched": sch.state_dict(), "step": step, "epoch": ep, "best": best, "val": rec, "vae": str(a.vae),
-                 "lat_mu": st[0].cpu(), "lat_sd": st[1].cpu(), "baseline_cd": base, "multi_tooth": True}, is_best, step)
+                 "lat_mu": st[0].cpu(), "lat_sd": st[1].cpu(), "baseline_cd": base, "multi_tooth": True, "voxc": N_VOXC},
+                is_best, step)
 
 
 # ------------------------------------------------------------------ 接进出冠流程（和体素模型同接口）

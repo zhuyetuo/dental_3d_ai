@@ -19,6 +19,7 @@ import torch  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).parent))
 import vae_vis as vv  # noqa: E402
+from dental_ai.generation import crown_eval as ce  # noqa: E402
 from dental_ai.generation import crown_flow as cf  # noqa: E402
 from dental_ai.generation import voxel_crown as vc  # noqa: E402
 from dental_ai.generation.voxel_crown import crop_center, nn_dist  # noqa: E402
@@ -44,7 +45,7 @@ def gen(dit, vae, st, f, dev, full=True):
     v, nrm = v.float(), nrm.float()
     gt = gt_of(f, dev)
     cd = cf.chamfer(v, gt[:, :3]) if len(v) else float("nan")
-    out = {"cd": cd}
+    out = {"cd": cd, "v": v, "gt": gt}
     if full:
         out.update(gt=gt, v=v, nrm=nrm, prep=prep,
                    err=nn_dist(v, gt[:, :3])[0].sqrt() if len(v) else torch.zeros(0, device=dev),
@@ -62,6 +63,35 @@ def voxel(m, f, dev, gt):
         print("voxel fail", f.name, e)
         z = torch.zeros(0, 3, device=dev)
         return z, z, float("nan")
+
+
+EVAL_CACHE = vv.R / "runs/watch/_eval_cache"
+EVAL_VER = "v1"
+
+
+def ref_eval(f, gt, vm, dev, ctx, y0):
+    """真牙冠和体素模型的功能指标（和扩散模型无关）→ 按文件内容缓存到磁盘，每次出图不用重算。"""
+    st = Path(f).stat()
+    p = EVAL_CACHE / f"{EVAL_VER}_{Path(f).parent.parent.name}_{Path(f).parent.name}_{Path(f).stem}_{st.st_size}_{int(st.st_mtime)}.json"
+    if p.exists():
+        return json.loads(p.read_text())
+    vx = voxel(vm, f, dev, gt)[0]
+    r = {"真牙冠": ce.evaluate(gt[:, :3], ctx, y0), "体素": ce.evaluate(vx, ctx, y0) if len(vx) else None}
+    EVAL_CACHE.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps(r, ensure_ascii=False))
+    return r
+
+
+def func_line(func):
+    """图标题里的一行功能指标。"""
+    a = func.get("全部") or {}
+    g, x = a.get("生成") or {}, a.get("体素") or {}
+    if not g.get("curv_ratio"):
+        return ""
+    pc = lambda v: f"{v:.0%}" if v is not None else "—"  # noqa: E731
+    return (f"功能指标（筛查池，真牙冠 = 1）：细节锐利度 生成 {g['curv_ratio']:.2f} / 体素 {x.get('curv_ratio') or 0:.2f} · "
+            f"起伏 生成 {g['relief_ratio']:.2f} · 咬到对颌 {pc(g['ant_touch'])} · 对颌接触面积 生成 {g['ant_area']:.1f} / "
+            f"真牙冠 {g['ant_area_ref']:.1f} mm² · 邻接 {pc(g['nb_touch'])}")
 
 
 def section3(ax, gt, a, b, axis, other):
@@ -90,13 +120,30 @@ def main():
     vm = vc.load(Path(os.environ.get("PREP_VOXEL_MODEL", vv.R / "models/generation/voxel_crown_multi.pt")), dev)
     cases, pool = vv.pick_cases(ep)
 
-    pool_cd = []
+    pool_cd, frows = [], []
     if not a.no_pool:
         for f in pool:
             try:
-                pool_cd.append((gen(dit, vae, st, f, dev, full=False)["cd"], f))
+                r = gen(dit, vae, st, f, dev, full=False)
+                pool_cd.append((r["cd"], f))
             except Exception as e:  # noqa: BLE001
                 print("pool fail", f.name, e)
+                continue
+            try:  # 功能指标：咬合接触 / 邻接 / 咬合面细节（出错只少这一例，不影响出图）
+                ctx = ce.context(f, dev)
+                y0 = float(r["gt"][:, 1].min()) + 2.0
+                fr = ref_eval(f, r["gt"], vm, dev, ctx, y0)
+                fr["生成"] = ce.evaluate(r["v"], ctx, y0)
+                fr["bite"] = "bite" in str(f)
+                frows.append(fr)
+            except Exception as e:  # noqa: BLE001
+                print("eval fail", f.name, e)
+    func = {}
+    for grp, sel in (("全部", lambda r: True), ("咬合数据", lambda r: r["bite"]), ("天然牙", lambda r: not r["bite"])):
+        rs = [r for r in frows if sel(r)]
+        if rs:
+            func[grp] = {k: ce.summarize(rs, k) for k in ("生成", "体素", "真牙冠")}
+    if pool_cd:
         ok = sorted([x for x in pool_cd if x[0] == x[0]], key=lambda x: -x[0])
         for cd, f in ok[:2]:
             cases.append(("当前最差", f, f"{'咬合数据' if 'bite' in str(f) else '天然牙'} {f.stem}"))
@@ -124,7 +171,8 @@ def main():
                                                     + e8.tobytes() + vv.radii(P).tobytes())
             m_["n"]["vox"] = len(P)
     pc = np.array([x[0] for x in pool_cd if x[0] == x[0]])
-    pool_stat = {"n": len(pc), "median": round(float(np.median(pc)), 4), "p90": round(float(np.quantile(pc, 0.9)), 4)} if len(pc) else None
+    pool_stat = {"n": len(pc), "median": round(float(np.median(pc)), 4), "p90": round(float(np.quantile(pc, 0.9)), 4),
+                 "func": func} if len(pc) else None
     (wd / "cases.json").write_text(json.dumps({"epoch": ep, "err_max": vv.ERR_MAX, "rad_q": vv.RAD_Q, "pool": pool_stat,
                                                "title": "扩散生成模型", "rec_label": "生成",
                                                "cases": meta}, ensure_ascii=False))
@@ -158,10 +206,11 @@ def main():
         axs[r_, 0].set_ylabel(f"【{g}】\n{name}\n生成 {d['cd']:.3f} mm\n体素 {vcd} mm", fontsize=9)
     for c, t in enumerate(cols):
         axs[0, c].set_title(t, fontsize=9)
-    ps = f" · 筛查池 {pool_stat['n']} 颗：中位 {pool_stat['median']:.3f} / 90% 分位 {pool_stat['p90']:.3f} mm" if pool_stat else ""
-    fig.suptitle(f"扩散生成模型 第 {ep} 轮 · 只看预备体和邻牙/对颌生成 vs 真牙冠{ps}\n"
+    ps = f" · 筛查池 {pool_stat['n']} 颗逐点距离：中位 {pool_stat['median']:.3f} / 90% 分位 {pool_stat['p90']:.3f} mm（仅参考）" if pool_stat else ""
+    fl = func_line(func)
+    fig.suptitle(f"扩散生成模型 第 {ep} 轮 · 只看预备体和邻牙/对颌生成 vs 真牙冠{ps}\n" + (fl + "\n" if fl else "") +
                  f"（误差色：绿 0 → 红 ≥{vv.ERR_MAX} mm；剖面：黑 真牙冠 / 红 生成 / 蓝 线上体素模型）", fontsize=11, y=0.998)
-    plt.tight_layout(rect=(0, 0, 1, 1 - 0.75 / (2.75 * nr)))
+    plt.tight_layout(rect=(0, 0, 1, 1 - (1.0 if fl else 0.75) / (2.75 * nr)))
     plt.savefig(a.out, dpi=150); plt.close(fig)
     if a.thumb and rows and len(rows[0][2]["v"]):
         d = rows[0][2]
@@ -170,7 +219,8 @@ def main():
         section3(ax[1], d["gt"][:, :3], d["v"], d["vox"], 0, (2, 1)); ax[1].set_title(f"{d['cd']:.3f} mm", fontsize=9)
         ax[0].set_xticks([]); ax[0].set_yticks([])
         plt.tight_layout(); plt.savefig(a.thumb, dpi=80); plt.close(fig)
-    print(json.dumps({"epoch": ep, "cases": [[m["group"], m["name"], m["cd"], m.get("vox_cd")] for m in meta], "pool": pool_stat},
+    print(json.dumps({"epoch": ep, "cases": [[m["group"], m["name"], m["cd"], m.get("vox_cd")] for m in meta],
+                      "pool": {k: v for k, v in (pool_stat or {}).items() if k != "func"}, "func": func},
                      ensure_ascii=False))
 
 
