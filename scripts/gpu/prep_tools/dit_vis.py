@@ -33,6 +33,11 @@ def gt_of(f, dev):
     return torch.tensor(cr, dtype=torch.float32, device=dev)
 
 
+# 调咬合目标：和对颌的最大重叠（mm）。0 = 刚好接触；CROWN_SEAT=off 关掉（看模型原始输出）
+_seat = os.environ.get("CROWN_SEAT", "0")
+SEAT = None if _seat.lower() in ("off", "none", "") else float(_seat)
+
+
 def gen(dit, vae, st, f, dev, full=True):
     b = cf.FlowDS([f], False)[0]
     g = torch.Generator(device=dev).manual_seed(0)
@@ -43,9 +48,14 @@ def gen(dit, vae, st, f, dev, full=True):
     prep = b["prep_s"].to(dev).float()
     v, nrm, _ = cf.surface_points(vae, lat, prep=prep)
     v, nrm = v.float(), nrm.float()
+    s = 0.0
+    if SEAT is not None and len(v):  # 调咬合：咬合面整块平移到和对颌刚好接触（颈部 / 边缘不动）
+        ant = ce.context(f, dev)["ant"][0]
+        if len(ant) >= 300:
+            v, s = ce.seat(v, ant, SEAT)
     gt = gt_of(f, dev)
     cd = cf.chamfer(v, gt[:, :3]) if len(v) else float("nan")
-    out = {"cd": cd, "v": v, "gt": gt}
+    out = {"cd": cd, "v": v, "gt": gt, "seat": s}
     if full:
         out.update(gt=gt, v=v, nrm=nrm, prep=prep,
                    err=nn_dist(v, gt[:, :3])[0].sqrt() if len(v) else torch.zeros(0, device=dev),
@@ -66,7 +76,7 @@ def voxel(m, f, dev, gt):
 
 
 EVAL_CACHE = vv.R / "runs/watch/_eval_cache"
-EVAL_VER = "v1"
+EVAL_VER = "v2"  # v2：对颌接触改成俯视高度图重叠
 
 
 def ref_eval(f, gt, vm, dev, ctx, y0):
@@ -89,13 +99,15 @@ def func_line(func):
     if not g.get("curv_ratio"):
         return ""
     pc = lambda v: f"{v:.0%}" if v is not None else "—"  # noqa: E731
+    b = (func.get("咬合数据") or {}).get("生成") or {}
+    sl = "已调咬合（刚好接触对颌）" if SEAT == 0 else (f"已调咬合（重叠 {SEAT:+.2f} mm）" if SEAT is not None else "未调咬合")
+    ba = f" · 咬合数据对颌接触面积 生成 {b['ant_area']:.1f} / 真牙冠 {b['ant_area_ref']:.1f} mm²" if b.get("ant_area") is not None else ""
     return (f"功能指标（筛查池，真牙冠 = 1）：细节锐利度 生成 {g['curv_ratio']:.2f} / 体素 {x.get('curv_ratio') or 0:.2f} · "
-            f"起伏 生成 {g['relief_ratio']:.2f} · 咬到对颌 {pc(g['ant_touch'])} · 对颌接触面积 生成 {g['ant_area']:.1f} / "
-            f"真牙冠 {g['ant_area_ref']:.1f} mm² · 邻接 {pc(g['nb_touch'])}")
+            f"起伏 生成 {g['relief_ratio']:.2f} · {sl} 咬到对颌 {pc(g['ant_touch'])}{ba} · 邻接 {pc(g['nb_touch'])}")
 
 
-def section3(ax, gt, a, b, axis, other):
-    for P, c, s in ((gt, "k", 1.2), (b, "#3b6fd1", 0.6), (a, "#d0402b", 0.8)):
+def section3(ax, gt, a, b, axis, other, ant=None):
+    for P, c, s in ((ant if ant is not None else gt[:0], "#9a9a9a", 0.8), (gt, "k", 1.2), (b, "#3b6fd1", 0.6), (a, "#d0402b", 0.8)):
         if len(P):
             q = P[P[:, axis].abs() < 0.12].cpu().numpy()
             ax.scatter(q[:, other[0]], q[:, other[1]], s=s, c=c, linewidths=0)
@@ -153,6 +165,10 @@ def main():
         try:
             r = gen(dit, vae, st, f, dev)
             r["vox"], r["vox_n"], r["vox_cd"] = voxel(vm, f, dev, r["gt"])
+            try:
+                r["ant"] = ce.context(f, dev)["ant"][0]
+            except Exception:  # noqa: BLE001
+                r["ant"] = None
             rows.append((g, name, r))
         except Exception as e:  # noqa: BLE001
             print("case fail", name, e)
@@ -200,8 +216,8 @@ def main():
                 ax.text(0.5, 0.5, "没有表面", ha="center", va="center", transform=ax.transAxes)
             else:
                 ax.imshow(im, extent=[-vv.LIM, vv.LIM, -vv.LIM, vv.LIM])
-        section3(axs[r_, 7], gp, v, vx, 0, (2, 1))
-        section3(axs[r_, 8], gp, v, vx, 2, (0, 1))
+        section3(axs[r_, 7], gp, v, vx, 0, (2, 1), d.get("ant"))
+        section3(axs[r_, 8], gp, v, vx, 2, (0, 1), d.get("ant"))
         vcd = f"{d['vox_cd']:.3f}" if d["vox_cd"] == d["vox_cd"] else "—"
         axs[r_, 0].set_ylabel(f"【{g}】\n{name}\n生成 {d['cd']:.3f} mm\n体素 {vcd} mm", fontsize=9)
     for c, t in enumerate(cols):
@@ -209,7 +225,7 @@ def main():
     ps = f" · 筛查池 {pool_stat['n']} 颗逐点距离：中位 {pool_stat['median']:.3f} / 90% 分位 {pool_stat['p90']:.3f} mm（仅参考）" if pool_stat else ""
     fl = func_line(func)
     fig.suptitle(f"扩散生成模型 第 {ep} 轮 · 只看预备体和邻牙/对颌生成 vs 真牙冠{ps}\n" + (fl + "\n" if fl else "") +
-                 f"（误差色：绿 0 → 红 ≥{vv.ERR_MAX} mm；剖面：黑 真牙冠 / 红 生成 / 蓝 线上体素模型）", fontsize=11, y=0.998)
+                 f"（误差色：绿 0 → 红 ≥{vv.ERR_MAX} mm；剖面：黑 真牙冠 / 红 生成 / 蓝 线上体素模型 / 灰 对颌）", fontsize=11, y=0.998)
     plt.tight_layout(rect=(0, 0, 1, 1 - (1.0 if fl else 0.75) / (2.75 * nr)))
     plt.savefig(a.out, dpi=150); plt.close(fig)
     if a.thumb and rows and len(rows[0][2]["v"]):

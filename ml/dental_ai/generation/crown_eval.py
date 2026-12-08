@@ -5,6 +5,10 @@
 扩散生成模型风格不同所以距离大，细节和接触却和真牙冠一致。所以主指标改成这里的功能指标。
 
 所有坐标是缓存坐标减预备体中心（和 FlowDS 验证时一致），咬合方向 +y。
+
+12-08 改：对颌接触改用俯视高度图（每一列 牙冠顶面 - 对颌底面 = 重叠，>0 穿进，<0 间隙）。
+原来的最近点 + 法向判断在对颌窝沟（凹面）处法向会翻，把间隙当成穿透，面积虚高；邻牙仍用最近点。
+seat()：咬合面整块沿 +y 平移到和对颌刚好接触（技工调咬合），颈部和边缘不动，咬合面形状不变。
 """
 from __future__ import annotations
 
@@ -77,6 +81,53 @@ def contact(crown, other, on):
     return {"touch": bool((sd < TOUCH).any()), "area": round(a, 2), "n": n, "gap": round(float(sd.min().clamp(min=0)), 3)}
 
 
+HCELL = 0.15  # mm，对颌重叠高度图格子
+
+
+def _hmap(p, mode):
+    import torch
+
+    G = int(round(2 * HALF / HCELL))
+    u = ((p[:, 0] + HALF) / HCELL).long().clamp(0, G - 1)
+    w = ((p[:, 2] + HALF) / HCELL).long().clamp(0, G - 1)
+    return torch.full((G * G,), -1e9 if mode == "amax" else 1e9, device=p.device).scatter_reduce(
+        0, u * G + w, p[:, 1].float(), mode).view(G, G)
+
+
+def occlusion(crown, ant):
+    """俯视高度图上和对颌的重叠：max = 最大重叠（99.5% 分位，mm，>0 穿进），area = 重叠 > -TOUCH 的面积 mm²。"""
+    import torch
+
+    if crown is None or len(crown) == 0 or len(ant) < 300:
+        return None
+    hc, ha = _hmap(crown, "amax"), _hmap(ant, "amin")
+    m = (hc > -1e8) & (ha < 1e8)
+    if m.sum() < 20:
+        return None
+    o = (hc - ha)[m]
+    mx = float(torch.quantile(o, 0.995))
+    return {"touch": mx > -TOUCH, "area": round(float((o > -TOUCH).sum()) * HCELL * HCELL, 2), "max": round(mx, 3)}
+
+
+def seat(v, ant, target=0.0, rigid=2.5, ramp=2.5, smax=0.6):
+    """咬合面整块沿 +y 平移，使和对颌的最大重叠 = target（mm）。顶部 rigid mm 刚性平移（咬合面形状不变），
+    往下 ramp mm 平滑过渡到 0，颈部 / 边缘不动。返回 (新点, 平移量)。最多移 smax mm。"""
+    import torch
+
+    r = occlusion(v, ant)
+    if r is None:
+        return v, 0.0
+    ytop = v[:, 1].max()
+    t = ((v[:, 1] - (ytop - rigid - ramp)) / ramp).clamp(0, 1)
+    w = t * t * (3 - 2 * t)
+    s = 0.0
+    for _ in range(3):
+        q = v.clone(); q[:, 1] += s * w
+        s = float(torch.tensor(s + target - occlusion(q, ant)["max"]).clamp(-smax, smax))
+    q = v.clone(); q[:, 1] += s * w
+    return q, s
+
+
 def detail(p):
     """咬合面细节：俯视高度图去掉 1 mm 尺度形状后的起伏（mm）、窝沟深度（起伏 95-5% 分位）、细节锐利度（0.2 mm 尺度曲率）。"""
     import torch
@@ -108,13 +159,13 @@ def evaluate(crown, ctx, y0):
     """一颗牙冠的全部功能指标。y0：邻接只看这个高度以上（颈部挨着牙龈 / 切割边，不算邻接）。"""
     if crown is None or len(crown) == 0:
         return None
-    return {"ant": contact(crown, *ctx["ant"]), "nb": contact(crown[crown[:, 1] > y0], *ctx["nb"]), "detail": detail(crown)}
+    return {"ant": occlusion(crown, ctx["ant"][0]), "nb": contact(crown[crown[:, 1] > y0], *ctx["nb"]), "detail": detail(crown)}
 
 
 def summarize(rows, key, ref="真牙冠"):
     """rows: [{名字: evaluate 结果}]；返回 key 这一种牙冠的汇总（细节对真牙冠的比值中位、咬到对颌 / 邻牙的比例、接触面积中位）。"""
     rat = {k: [] for k in ("curv", "relief", "depth")}
-    ant_t, nb_t, ant_a, ant_a_ref, ant_n = [], [], [], [], []
+    ant_t, nb_t, ant_a, ant_a_ref, ant_mx = [], [], [], [], []
     for r in rows:
         a, g = r.get(key), r.get(ref)
         if not a or not g:
@@ -123,10 +174,10 @@ def summarize(rows, key, ref="真牙冠"):
             for k in rat:
                 rat[k].append(a["detail"][k] / max(g["detail"][k], 1e-6))
         if a["ant"] and g["ant"]:
-            ant_t.append(a["ant"]["touch"]); ant_a.append(a["ant"]["area"]); ant_a_ref.append(g["ant"]["area"]); ant_n.append(a["ant"]["n"])
+            ant_t.append(a["ant"]["touch"]); ant_a.append(a["ant"]["area"]); ant_a_ref.append(g["ant"]["area"]); ant_mx.append(a["ant"]["max"])
         if a["nb"]:
             nb_t.append(a["nb"]["touch"])
     med = lambda x: round(float(np.median(x)), 3) if len(x) else None  # noqa: E731
     return {"n": len(rows), "curv_ratio": med(rat["curv"]), "relief_ratio": med(rat["relief"]), "depth_ratio": med(rat["depth"]),
             "ant_touch": round(float(np.mean(ant_t)), 3) if ant_t else None, "ant_area": med(ant_a), "ant_area_ref": med(ant_a_ref),
-            "ant_points": med(ant_n), "nb_touch": round(float(np.mean(nb_t)), 3) if nb_t else None}
+            "ant_max": med(ant_mx), "nb_touch": round(float(np.mean(nb_t)), 3) if nb_t else None}
