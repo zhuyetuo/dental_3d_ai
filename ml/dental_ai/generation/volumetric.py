@@ -1253,6 +1253,46 @@ class _ContactField:
         return torch.where(ok, torch.maximum(phi, lim), phi)
 
 
+def _antagonist_cap(antagonist, to_loc, origin, h, shape, clearance: float, z_floor: float, r_ball: float | None = None):
+    """对颌在牙冠局部坐标（z = 咬合方向）里每一列 (x, y) 允许的最高 z：对颌下表面高度往下让出 clearance 的球形偏移
+    （min over |d| ≤ r of bottom(x + d) − sqrt(r² − |d|²)，r = clearance），斜面上也保证真实距离约 ≥ clearance。
+    返回 (X, Y, 1) 的 torch 张量（没有对颌的列为 +inf），没有对颌点落在格子上时返回 None。"""
+    import torch
+
+    dev = _resolve_device("cuda")
+    lo = np.asarray(origin, float)
+    hi = lo + (np.asarray(shape) - 1) * h
+    keep = np.flatnonzero(((antagonist.triangles_center[:, :2] > -1e9).all(1)))
+    pts_w = np.asarray(trimesh.sample.sample_surface(antagonist.submesh([keep], append=True),
+                                                     int(np.clip(antagonist.area / (h * h) * 3, 200_000, 3_000_000)), seed=3)[0])
+    p = to_loc(pts_w)
+    m = ((p[:, 0] >= lo[0] - 1) & (p[:, 0] <= hi[0] + 1) & (p[:, 1] >= lo[1] - 1) & (p[:, 1] <= hi[1] + 1) & (p[:, 2] > z_floor))
+    p = p[m]
+    if len(p) < 100:
+        return None
+    ix = np.round((p[:, 0] - lo[0]) / h).astype(int)
+    iy = np.round((p[:, 1] - lo[1]) / h).astype(int)
+    ok = (ix >= 0) & (ix < shape[0]) & (iy >= 0) & (iy < shape[1])
+    bottom = np.full(shape[0] * shape[1], np.inf, np.float32)
+    np.minimum.at(bottom, ix[ok] * shape[1] + iy[ok], p[ok, 2].astype(np.float32))
+    bottom = ndimage.minimum_filter(bottom.reshape(shape[0], shape[1]), size=3, mode="nearest")  # 采样空格
+    b = torch.as_tensor(bottom, device=dev)
+    # 滚一个半径 R ≥ clearance 的球再整体上移 R − clearance：曲率半径 ≥ R（不出尖褶），真实距离仍 ≥ clearance
+    r = max(clearance, float(os.environ.get("REBUILD_ANT_CAP_R", "0.8")) if r_ball is None else r_ball)
+    k = int(np.ceil(r / h))
+    lim = b - r
+    if k > 0:
+        pad = torch.nn.functional.pad(b[None, None], (k, k, k, k), value=float("inf"))[0, 0]
+        for dx in range(-k, k + 1):
+            for dy in range(-k, k + 1):
+                d2 = (dx * h) ** 2 + (dy * h) ** 2
+                if d2 > r * r:
+                    continue
+                sh = pad[k + dx:k + dx + shape[0], k + dy:k + dy + shape[1]]
+                lim = torch.minimum(lim, sh - float(np.sqrt(r * r - d2)))
+    return (lim + (r - max(clearance, 0.0)))[:, :, None]
+
+
 def rebuild_volume(
     outer: trimesh.Trimesh,
     outer_loop: np.ndarray,
@@ -1268,8 +1308,11 @@ def rebuild_volume(
     neighbors: dict | None = None,
     contact_target: float = -0.03,
     anterior: bool = False,
+    antagonist: trimesh.Trimesh | None = None,
+    occl_clearance: float | None = None,
 ):
-    """体积法重建外表面：低显存 GPU 体素化 + 按构造保厚度 + 严格亏格 0 Surface Nets + 精确颈缘切割连接。"""
+    """体积法重建外表面：低显存 GPU 体素化 + 按构造保厚度 + 严格亏格 0 Surface Nets + 精确颈缘切割连接。
+    antagonist + occl_clearance：距离场里给牙冠加对颌上限（见 _antagonist_cap），邻接往外拉时不把咬合面顶进对颌。"""
     import torch
     from trimesh.grouping import group_rows
 
@@ -1507,6 +1550,12 @@ def rebuild_volume(
                         dense = to_loc(np.asarray(trimesh.sample.sample_surface(nb, int(np.clip(nb.area / 0.0009, 100_000, 400_000)), seed=1)[0]))
                         cfields[nfdi].setup_true(dense)
             z_cap = float(origin[2] + 3.0 * h)
+            ant_lim = None
+            if antagonist is not None and occl_clearance is not None and os.environ.get("REBUILD_ANT_CAP", "1") == "1":
+                cap_c = float(occl_clearance)
+                ant_lim = _antagonist_cap(antagonist, to_loc, origin, h, shape, cap_c, z_min_m)
+                ant_bot = _antagonist_cap(antagonist, to_loc, origin, h, shape, 0.0, z_min_m, r_ball=0.0)  # 对颌真实底面，只用来判咬穿
+                info["ant_cap"] = ant_lim is not None
             _dbg_dump = os.environ.get("REBUILD_DUMP")
             if _dbg_dump:  # 调试：两个裙边实体、保厚壳单独的等值面（世界坐标）
                 os.makedirs(_dbg_dump, exist_ok=True)
@@ -1602,6 +1651,23 @@ def rebuild_volume(
                 phi_final = torch.maximum(phi_final, z_cap - zs_g)
                 if sf > 0:
                     phi_final = _gaussian3d_gpu(phi_final, sf)
+                # 只在真咬穿时才上：实体部分高出“对颌底面”超过 REBUILD_ANT_CAP_TRIGGER（0.1 mm）。全局都切会把每颗咬合面削平一点
+                # （评分卡：比邻牙矮 0.02–0.05、可打印掉），没咬穿的牙保持原样
+                if ant_lim is not None:
+                    trig = float(os.environ.get("REBUILD_ANT_CAP_TRIGGER", "0.1"))
+                    hit = ant_bot is not None and bool(((phi_final < -h) & (zs_g - ant_bot > trig)).any())
+                    info["ant_cap_hit"] = hit
+                    if not hit:
+                        ant_lim = None
+                if ant_lim is not None:
+                    # 对颌上限（12-10）：邻接整侧外拉（横向高斯 REBUILD_CONTACT_LATERAL 3.2 mm）会把咬合面一起抬高，F5032 16 号
+                    # 抬了 1.1 mm、压进对颌 0.58 mm（拉宽 0.5 时 +0.29）。高于“对颌底面 − 间隙”的一律算外面；保厚壳（phi_shell < 0）不削，
+                    # 预备体磨得不够时冠厚优先
+                    cut = torch.minimum(zs_g - ant_lim, phi_shell)
+                    kb = float(os.environ.get("REBUILD_ANT_CAP_BLEND", "0.15"))  # 平滑 max，切面和原表面之间不留折痕
+                    hb = torch.clamp(kb - (phi_final - cut).abs(), min=0.0)
+                    hard = torch.maximum(phi_final, cut)
+                    phi_final = torch.maximum(hard, torch.minimum(hard + hb * hb / (4 * kb), phi_shell))
                 # 网格回量（REBUILD_CONTACT_MESH=1）：体素里估的真实距离和提出网格（Surface Nets + Taubin）后实测的差零点零几毫米
                 # （10534 对 17：估 0.017、网格上 0.059）。提出网格后用评分卡同一把尺子量，还有缝就按差值把这颗邻牙的停止阈值往下压，
                 # 从同一个场重来一次；重来的结果更贴（且没压进超过 0.05）才用
