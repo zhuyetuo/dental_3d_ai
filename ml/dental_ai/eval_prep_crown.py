@@ -136,7 +136,9 @@ def _one(args) -> list[dict]:
                     if os.environ.get("CARD_DUMP"):  # 存下网格（出对比图用）：牙冠、原来的牙（颈缘线以上）、对颌、邻牙、咬合方向
                         dd = Path(os.environ["CARD_DUMP"]) / f"{pid}_{fdi}_{mode}"
                         dd.mkdir(parents=True, exist_ok=True)
-                        for nm, m in (("crown", crown), ("real", real_top), ("ant", ant), ("mesial", mesial), ("distal", distal)):
+                        prep_tooth = tooth_mesh(prep, lab, fdi)  # 磨过的那颗牙（网页对比页垫在牙冠下面）
+                        for nm, m in (("crown", crown), ("real", real_top), ("ant", ant), ("mesial", mesial), ("distal", distal),
+                                       ("prep", prep_tooth)):
                             m.export(dd / f"{nm}.ply")
                         np.save(dd / "up.npy", np.asarray(up, float))
                     rows.append({**base, "kind": mode, **extra, **score_crown(crown, up, mesial, distal, ant, reference=real_top)})

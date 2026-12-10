@@ -131,6 +131,19 @@ async def create_case(
     return case
 
 
+COMPARE_DIR = demos.DEMO_DIR / "local" / "compare"
+
+
+@app.get("/api/compare/{path:path}")
+def compare_file(path: str) -> FileResponse:
+    """牙冠效果对比页的数据（scripts/make_web_compare.py 离线算好，demo/local/compare/<版本>/）。"""
+    base = COMPARE_DIR.resolve()
+    f = (base / path).resolve()
+    if base not in f.parents or not f.is_file():
+        raise HTTPException(404)
+    return FileResponse(f, headers={"Cache-Control": "no-cache"} if f.suffix == ".json" else None)
+
+
 @app.get("/api/demos")
 def list_demos() -> list[dict]:
     """网页演示用的示例病例（仓库 demo/ 目录）。"""

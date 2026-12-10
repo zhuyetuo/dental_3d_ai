@@ -328,6 +328,16 @@ export function App() {
             </button>
           </div>
         )}
+        <a
+          href="/compare.html"
+          target="_blank"
+          rel="noreferrer"
+          className="compare-link"
+          title="固定病例 / 实际病例 / 最好 / 最差：真牙冠、现网生成、对照版本并排，提前算好，打开就能看"
+          style={{ display: "block", margin: "0 0 10px", padding: "7px 10px", borderRadius: 6, background: "#e3eff5", color: "#2f6f8f", fontWeight: 600, textDecoration: "none" }}
+        >
+          牙冠效果对比（真牙冠 / 现网 / 对照）→
+        </a>
         {(
           [
             { key: "segment", title: "分割示例", defaultOpen: false },
