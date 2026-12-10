@@ -133,6 +133,12 @@ def _one(args) -> list[dict]:
                     extra.update({"rebuild_mode": rb.get("mode", "band" if rb else None), "rebuild_fail": rb.get("fail"),
                                   "rebuild_full_fail": rb.get("full_fail")})
                     extra.update(_offsets(real_top, crown, up, hm))
+                    if os.environ.get("CARD_DUMP"):  # 存下网格（出对比图用）：牙冠、原来的牙（颈缘线以上）、对颌、邻牙、咬合方向
+                        dd = Path(os.environ["CARD_DUMP"]) / f"{pid}_{fdi}_{mode}"
+                        dd.mkdir(parents=True, exist_ok=True)
+                        for nm, m in (("crown", crown), ("real", real_top), ("ant", ant), ("mesial", mesial), ("distal", distal)):
+                            m.export(dd / f"{nm}.ply")
+                        np.save(dd / "up.npy", np.asarray(up, float))
                     rows.append({**base, "kind": mode, **extra, **score_crown(crown, up, mesial, distal, ant, reference=real_top)})
             except Exception as exc:  # noqa: BLE001
                 rows.append({**base, "kind": "error", "error": f"{type(exc).__name__}: {exc}"[:200]})

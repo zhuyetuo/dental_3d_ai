@@ -928,6 +928,7 @@ class VoxelRefinedGenerator:
     贴到体素模型的精修点上（底边也跟着走）。其他牙位、没有预备体、出错时交给 base（原来的生成器）。"""
 
     name = "learned+voxel"
+    TAG = "voxel"
     accepts_margin = True
     accepts_prep = True
     TEETH = (16, 26)
@@ -985,8 +986,25 @@ class VoxelRefinedGenerator:
             tooth.info["voxel_skipped"] = f"{type(exc).__name__}: {exc}"
             return tooth
 
-    def _generate(self, ctx, target, margin, prep):
+    def _predict(self, pp, c, nb, ant, target, tooth):
+        """数据坐标的预备体 / 邻牙 / 对颌点 → 外表面点和外法向（数据坐标）。体素模型版；扩散路（flow_crown）换掉这一步。"""
         import torch
+
+        if self._model is None:
+            self._model = load(self.model_path)
+        ctx4 = np.concatenate([np.c_[nb - c, np.ones(len(nb))], np.c_[ant - c, np.full(len(ant), 2.0)]])
+        bt = {"prep": torch.tensor(pp - c, dtype=torch.float32)[None], "ctx": torch.tensor(ctx4, dtype=torch.float32)[None]}
+        if hasattr(self._model, "set_fdi"):  # 加强版按牙位调制
+            self._model.set_fdi(target.fdi)
+        p, pn = predict_points(self._model, make_inputs(bt, "cuda"))[0]
+        return p.float().cpu().numpy() + c, pn.float().cpu().numpy()
+
+    def _surface(self, verts, faces, p, pn, target):
+        """贴好的网格 → 最终外表面（数据坐标），返回 (verts, faces, info)。"""
+        return occlusal_surface(verts, faces, p, pn, self.model_path.parent / "occl_library", anterior=target.fdi % 10 <= 3)
+
+    def _generate(self, ctx, target, margin, prep):
+        import torch  # noqa: F401
         import trimesh
 
         from ..geometry import estimate_arch_frame
@@ -1004,8 +1022,6 @@ class VoxelRefinedGenerator:
             if not str(tooth.info.get("source", "")).startswith("learned"):
                 raise ValueError("形状模型没出结果（" + str(tooth.info.get("learned_fallback")) + "）")
         lap = float(os.environ.get("VOXEL_LAP", self.lap))
-        if self._model is None:
-            self._model = load(self.model_path)
         rot = canonical_rotation(estimate_arch_frame(ctx.mesh, ctx.labels, ctx.jaw), ctx.jaw)
         sign = np.array([-1.0, 1, 1]) if (target.fdi // 10) in (2, 3) else np.ones(3)
         A = rot.T @ np.diag(sign) @ R_DATA  # 世界坐标 @ A = 数据坐标
@@ -1040,12 +1056,7 @@ class VoxelRefinedGenerator:
         nb = nb[rng.choice(len(nb), min(len(nb), 15000), replace=False)]
         if len(ant):
             ant = ant[rng.choice(len(ant), min(len(ant), 15000), replace=False)]
-        ctx4 = np.concatenate([np.c_[nb - c, np.ones(len(nb))], np.c_[ant - c, np.full(len(ant), 2.0)]])
-        bt = {"prep": torch.tensor(pp - c, dtype=torch.float32)[None], "ctx": torch.tensor(ctx4, dtype=torch.float32)[None]}
-        if hasattr(self._model, "set_fdi"):  # 加强版按牙位调制
-            self._model.set_fdi(target.fdi)
-        p, pn = predict_points(self._model, make_inputs(bt, "cuda"))[0]
-        p, pn = p.float().cpu().numpy() + c, pn.float().cpu().numpy()
+        p, pn = self._predict(pp, c, nb, ant, target, tooth)
         if os.environ.get("VOXEL_DUMP"):  # 调试：存下输入、输出（数据坐标）
             Path(os.environ["VOXEL_DUMP"]).mkdir(parents=True, exist_ok=True)
             np.savez(Path(os.environ["VOXEL_DUMP"]) / f"{target.fdi}_{len(pp)}_{int(c[0] * 1000)}.npz", prep=pp, nb=nb, ant=ant, pts=p, c=c,
@@ -1082,16 +1093,23 @@ class VoxelRefinedGenerator:
         if not direct_ok:
             verts, faces = fit_mesh(to_data(tooth.crown.vertices), np.asarray(tooth.crown.faces), [], p, self.iters, lap,
                                     subdivide=len(tooth.crown.vertices) < 5000)
+            fit_v, fit_f = verts.copy(), np.asarray(faces).copy()
             if surface == "poisson":  # 逐顶点贴点会带体素点的噪声（表面密密麻麻的小凹凸），投到泊松重建的光滑表面上
-                verts, faces, extra = occlusal_surface(verts, faces, p, pn, self.model_path.parent / "occl_library",
-                                                       anterior=target.fdi % 10 <= 3)
+                verts, faces, extra = self._surface(verts, faces, p, pn, target)
                 tooth.info.update(extra)
+            if os.environ.get("STAGE_DUMP"):  # 调试：各步（点 / 贴合网格 / 泊松投影后）存下来，数据坐标
+                Path(os.environ["STAGE_DUMP"]).mkdir(parents=True, exist_ok=True)
+                raw = getattr(self, "_raw_pts", None)
+                np.savez(Path(os.environ["STAGE_DUMP"]) / f"{self.TAG}_{target.fdi}_{int(abs(c[0]) * 1000)}_{int(abs(c[2]) * 1000)}.npz",
+                         A=A, c=c, pts=p, nrm=pn, raw=raw if raw is not None else p, fit_v=fit_v, fit_f=fit_f,
+                         fin_v=np.asarray(verts), fin_f=np.asarray(faces), shape_v=to_data(tooth.crown.vertices),
+                         shape_f=np.asarray(tooth.crown.faces), prep=pp)
         crown = trimesh.Trimesh(verts @ np.linalg.inv(A), faces, process=False)
         if ((crown.triangles_center - crown.vertices.mean(axis=0)) * crown.face_normals).sum() < 0:
             crown.invert()
         tooth.crown = crown
         tooth.method = self.name
-        tooth.info["source"] = f"{tooth.info.get('source')}+voxel:{self.model_path.name}"
+        tooth.info["source"] = f"{tooth.info.get('source')}+{self.TAG}:{self.model_path.name}"
         tooth.info["voxel_points"] = int(len(p))
         tooth.info["voxel_surface"] = surface
         return tooth

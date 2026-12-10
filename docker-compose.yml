@@ -64,6 +64,10 @@ x-backend-common: &backend-common
     # RADIAL_NO_MARGIN: "1"
     # 上颌第一磨牙（16 / 26）预备体牙冠外表面：体素模型（照 VBCD），形状模型的网格贴到它的点上（真实预备体 CD-L2 0.404 → 0.338、牙尖 1.38 → 0.90 mm）
     PREP_VOXEL_MODEL: /models/generation/voxel_crown_multi.pt
+    # 后牙（14–17 / 24–27 / 34–37 / 44–47）预备体牙冠外表面：扩散生成模型（形状编码器 + DiT）出点 + 调咬合，再贴形状模型网格；
+    # 其他牙位 / 出错 / 生成大小不对时退回上面的体素路。12-09 评分卡 20 人 70 颗：外形 RMSE 更好 26/9、最大偏差更好 33/2、
+    # 可打印不降（86% = 86%、真颈缘 51% → 57%）。注释掉这一行回到体素路
+    PREP_FLOW_MODEL: /models/generation/crown_flow_serve.pt
     REBUILD_OCCL_PROTECT: "0.25"
     # 颈缘线：fused = 学习式（模拟口扫上训的）和几何方法融合——两条线差不到 0.8 mm 才用学习式，并就近贴棱，否则用几何
     # （11-25 预备体评分卡：颈缘线误差 0.546 → 0.458 mm，外形 RMSE 0.527 → 0.485 mm）；去掉这两行回到几何方法

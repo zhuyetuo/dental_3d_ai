@@ -767,7 +767,10 @@ def generate_prep_crown(
     side_off = [float(x) for x in os.environ.get("PREP_SIDE_OFFSET", "0.13,0.20,0.23").split(",")]
     if outer_tooth.info.get("voxel_skipped"):  # 16 / 26 体素路出错退回了扩散模型：形状差很多（真实病例轮廓 0.18 → 0.32 mm），要让人看到
         warnings.append(f"{fdi} 体素精修没用上（{str(outer_tooth.info['voxel_skipped'])[:80]}），外形用的是备用模型")
-    if not str(outer_tooth.info.get("source", "")).count("voxel"):  # 16 / 26 体素模型这条路侧面不瘦（评分卡 +0.0–0.5 mm），不加
+    # 体素模型 / 扩散生成模型这两条路侧面不瘦（体素评分卡 +0.0–0.5 mm；扩散 12-09 量到贴网格后侧面 +0.02 mm，
+    # 再加厚就胖 0.2 mm、80% 的牙更差），不加
+    src = str(outer_tooth.info.get("source", ""))
+    if "voxel" not in src and "+flow:" not in src:
         _side_bulge(outer, outer_loop, crown_margin, frame, side_off)
 
     # 3. 邻接 + 最小厚度（颈缘线附近 gap_taper + 0.5 mm 内的顶点不动、不检查）

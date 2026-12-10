@@ -966,7 +966,7 @@ def val_dit(dit, vae, st, vdl, dev, n_max=32, steps=32):
 def load_vae(path, dev):
     import torch
 
-    ck = torch.load(path, map_location=dev, weights_only=False)
+    ck = path if isinstance(path, dict) else torch.load(path, map_location=dev, weights_only=False)
     pe = (ck["state"]["qp.0.weight"].shape[1] - 3) // 6
     vae = build_vae(rep="band" if ck["state"]["head.3.weight"].shape[0] == 7 else "sdf", pe=pe, qpe=ck.get("qpe", 0)).to(dev)
     vae.load_state_dict(ck["state"])

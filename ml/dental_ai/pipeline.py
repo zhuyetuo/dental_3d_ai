@@ -37,23 +37,29 @@ from .segmentation.remote import RemoteSegmenter
 
 def _prep_outer_generator(generator):
     """预备体牙冠外表面：_prep_outer_generator_base 的生成器；设了 PREP_SDF_MODEL 时用端到端 3D SDF 模型；
-    设了 PREP_VOXEL_MODEL 时，上颌第一磨牙改用“形状模型网格贴到体素模型的点上”（generation/voxel_crown.py）。"""
+    设了 PREP_VOXEL_MODEL 时，上颌第一磨牙改用“形状模型网格贴到体素模型的点上”（generation/voxel_crown.py）；
+    设了 PREP_FLOW_MODEL 时，后牙改用扩散生成模型的点 + 调咬合（generation/flow_crown.py），其他牙位 / 出错退回体素路。"""
     g = _prep_outer_generator_base(generator)
     sdf = os.environ.get("PREP_SDF_MODEL")
     if sdf and Path(sdf).is_file():
         from .generation.sdf_crown import SdfCrownGenerator
 
         return SdfCrownGenerator(g, sdf)
-    vox = os.environ.get("PREP_VOXEL_MODEL")
-    if not vox or not Path(vox).is_file():
-        return g
     fb = getattr(g, "fallback", None)
     shape = fb if getattr(fb, "name", "") == "learned" else (g if getattr(g, "name", "") == "learned" else None)
     if shape is None:
         return g
-    from .generation.voxel_crown import VoxelRefinedGenerator
+    vox = os.environ.get("PREP_VOXEL_MODEL")
+    if vox and Path(vox).is_file():
+        from .generation.voxel_crown import VoxelRefinedGenerator
 
-    return VoxelRefinedGenerator(g, shape, vox)
+        g = VoxelRefinedGenerator(g, shape, vox)
+    flow = os.environ.get("PREP_FLOW_MODEL")  # 扩散生成模型（后牙），不覆盖的牙位 / 出错时退回上面的体素路
+    if flow and Path(flow).is_file():
+        from .generation.flow_crown import FlowRefinedGenerator
+
+        g = FlowRefinedGenerator(g, shape, flow)
+    return g
 
 
 def _prep_outer_generator_base(generator):
