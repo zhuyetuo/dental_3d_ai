@@ -229,7 +229,7 @@ class MirrorTemplateGenerator(ToothGenerator):
         """center：直接指定牙冠中心（预备体牙冠用颈缘线中心）。"""
         if target.kind == "closed":
             raise ValueError(f"{target.fdi} 的间隙已关闭，不生成")
-        arch = estimate_arch_frame(ctx.mesh, ctx.labels, ctx.jaw)
+        arch = estimate_arch_frame(ctx.mesh, ctx.labels, ctx.jaw, antagonist=ctx.antagonist, target=target.fdi)
         up = arch.occlusal
         place = self.placement(ctx, arch, target, center)
         crown, source = self._donor(ctx, arch, target.fdi, place)

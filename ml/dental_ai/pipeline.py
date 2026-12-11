@@ -146,7 +146,8 @@ def run(
     ctx = GenerationContext(
         mesh=mesh, labels=labels, jaw=jaw, antagonist=antagonist, excluded_donors=frozenset(prepared_teeth or [])
     )
-    up = estimate_arch_frame(mesh, labels, jaw).occlusal
+    # 局部牙弓（只有预备体 + 邻牙 + 对颌）时按第一颗预备体的邻牙和对颌定局部坐标系
+    up = estimate_arch_frame(mesh, labels, jaw, antagonist=antagonist, target=min(prepared_teeth) if prepared_teeth else None).occlusal
     gum = gum_mesh(mesh, labels)
 
     margins, report["margins"] = {}, {}

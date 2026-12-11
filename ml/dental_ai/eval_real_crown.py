@@ -110,9 +110,13 @@ def _patch_arch_frame() -> None:
 
     orig = geometry.estimate_arch_frame
 
-    def patched(mesh, labels, jaw):
+    def patched(mesh, labels, jaw, **kw):
+        # 12-10 起线上自己会在局部牙弓上用邻牙 + 对颌定局部坐标系（geometry.local_arch_frame）；默认评测就走线上的，
+        # EVAL_FRAME=dataset 才用下面的数据集坐标（和 12-10 以前的评测结果对比用）
+        if os.environ.get("EVAL_FRAME", "local") != "dataset":
+            return orig(mesh, labels, jaw, **kw)
         try:
-            return orig(mesh, labels, jaw)
+            return geometry.full_arch_frame(mesh, labels, jaw)
         except ValueError:
             c16 = np.asarray(mesh.vertices)[np.asarray(labels) == 16].mean(0)
             return geometry.ArchFrame(origin=c16 + np.array([0.0, 0.0, -24.0]), occlusal=np.array([0.0, 1.0, 0.0]),

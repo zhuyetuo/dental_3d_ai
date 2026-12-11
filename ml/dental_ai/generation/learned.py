@@ -1044,7 +1044,7 @@ class LearnedGenerator:
             raise ValueError(f"{target.fdi} 的间隙已关闭，不生成")
         if target.fdi % 10 == 8:
             return self._fall(ctx, target, "第三磨牙")
-        arch = estimate_arch_frame(ctx.mesh, ctx.labels, ctx.jaw)
+        arch = estimate_arch_frame(ctx.mesh, ctx.labels, ctx.jaw, antagonist=ctx.antagonist, target=target.fdi)
         rot = canonical_rotation(arch, ctx.jaw)
         labels = np.asarray(ctx.labels).copy()
         labels[np.isin(labels, list(ctx.excluded_donors) + [target.fdi])] = 0  # 预备体形态被磨改过，不当上下文
@@ -1137,7 +1137,7 @@ class LearnedGenerator:
         from ..geometry import estimate_arch_frame
         from .base import GeneratedTooth
 
-        arch = estimate_arch_frame(ctx.mesh, ctx.labels, ctx.jaw)
+        arch = estimate_arch_frame(ctx.mesh, ctx.labels, ctx.jaw, antagonist=ctx.antagonist)
         rot = canonical_rotation(arch, ctx.jaw)
         labels = np.asarray(ctx.labels).copy()
         labels[np.isin(labels, list(ctx.excluded_donors))] = 0

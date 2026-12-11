@@ -6,6 +6,12 @@
 
     python scripts/make_cf_demos.py --data ~/zyt/dental_data/crownfusion/CrownFusion --model models/generation/toothgen_prep.pt \
         --rows runs/shape_prep/cf_test/rows.json
+
+--live：牙冠完全走线上流程——外表面 = pipeline._prep_outer_generator(make_generator())（模型由环境变量决定，和 worker 一样：
+先 source /tmp/cmp_env.sh），咬合方向 = geometry.estimate_arch_frame（局部牙弓退回邻牙 + 对颌定的局部坐标系），不用数据集坐标：
+
+    source /tmp/cmp_env.sh && .venv/bin/python scripts/make_cf_demos.py --live --data ~/zyt/dental_data/crownfusion/CrownFusion \
+        --cases 10927 10570 11387
 """
 from __future__ import annotations
 
@@ -128,43 +134,114 @@ def build(model, d: Path, out: Path, device: str, vox=None) -> dict:
             "warnings": warnings, "vs_technician_mean": report["comparison"]["16"]["mean_mm"]}
 
 
+def build_live(generator, outer_gen, d: Path, out: Path) -> dict:
+    """线上流程出牙冠：局部牙弓（15 / 16 预备体 / 17 + 对颌）直接交给 generate_prep_crown + 线上外表面生成器，
+    咬合方向和外表面生成器里的坐标系都由 estimate_arch_frame 的局部坐标系给（邻牙 + 对颌），不用数据集坐标。"""
+    from dental_ai.eval_real_crown import build_arch
+    from dental_ai.geometry import estimate_arch_frame
+    from dental_ai.io import export_colored_ply
+
+    mesh, labels, antagonist, crown, prep, margin = build_arch(d)
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "result").mkdir(exist_ok=True)
+    mesh.export(out / "mesh.obj")
+    save_labels(out / "labels.json", labels, "upper", patient_id=f"fdi16-{d.name}")
+    antagonist.export(out / "antagonist.obj")
+    crown.export(out / "original_16.stl")
+    up = estimate_arch_frame(mesh, labels, "upper", antagonist=antagonist, target=16).occlusal
+    pc = generate_prep_crown(mesh, labels, "upper", 16, margin, up, antagonist=antagonist,
+                             library=getattr(generator, "library", None), outer_generator=outer_gen)
+    solid, info, warnings = pc.mesh, pc.info, pc.warnings
+    (pc.die if pc.die is not None else prep).export(out / "result" / "prep_16.stl")
+    solid.export(out / "result" / "crown_16.stl")
+    export_colored_ply(out / "result" / "segmentation.ply", mesh, labels)
+    save_labels(out / "result" / "labels.json", labels, "upper", patient_id=f"fdi16-{d.name}")
+    (out / "result" / "margins.json").write_text(json.dumps({"16": {"points": margin.tolist(), "source": "dataset"}}))
+    (out / "result" / "cervical_lines.json").write_text("{}")
+    dist = cKDTree(trimesh.sample.sample_surface(solid, 60000, seed=0)[0]).query(np.asarray(crown.vertices))[0]
+    src = str(info.get("source", ""))
+    report = {
+        "jaw": "upper", "segmenter": "数据集标注", "teeth": [15, 16, 17], "missing": [], "orientation": None, "numbering": None,
+        "warnings": warnings + ["局部牙弓（FDI 16 Crown Dataset 真实预备体，只有 15、17 和对颌），和网页同一套线上模型与流程离线算好；"
+                                "坐标系由两颗邻牙和对颌定，不需要整副牙弓；“原始牙”= 技师设计的牙冠"],
+        "generated": [{"fdi": 16, "file": "crown_16.stl", "method": "prep_crown", "watertight": bool(solid.is_watertight), "prep_file": "prep_16.stl",
+                       **{k: v for k, v in info.items() if isinstance(v, (int, float, str, bool))}}],
+        "margins": {"16": {"source": "数据集（预备体网格开边界）", "confidence": None, "method": "dataset"}},
+        "comparison": {"16": {"mean_mm": round(float(dist.mean()), 3), "median_mm": round(float(np.median(dist)), 3),
+                              "p95_mm": round(float(np.percentile(dist, 95)), 3), "max_mm": round(float(dist.max()), 3),
+                              "within_03": round(float((dist <= 0.3).mean()), 3)}},
+        "generate_teeth": None,
+    }
+    (out / "result" / "report.json").write_text(json.dumps(report, ensure_ascii=False))
+    up_err = float(np.degrees(np.arccos(np.clip(np.asarray(up) @ np.array([0.0, 1.0, 0.0]), -1, 1))))
+    return {"case": d.name, "watertight": bool(solid.is_watertight), "source": src, "warnings": warnings,
+            "vs_technician_mean": report["comparison"]["16"]["mean_mm"], "up_vs_dataset_deg": round(up_err, 2)}
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--data", type=Path, required=True)
-    ap.add_argument("--model", type=Path, required=True)
+    ap.add_argument("--model", type=Path, help="形状模型（非 --live）")
     ap.add_argument("--voxel", type=Path, help="体素模型（generation/voxel_crown.py）：外表面贴到它的点上")
-    ap.add_argument("--rows", type=Path, required=True, help="eval_crownfusion 的 rows.json：按距离挑好 / 中等 / 偏难各一例")
+    ap.add_argument("--rows", type=Path, help="eval_crownfusion 的 rows.json：按距离挑好 / 中等 / 偏难各一例")
+    ap.add_argument("--cases", nargs="+", help="直接指定病例（依次标 效果好 / 中等 / 偏难）")
+    ap.add_argument("--live", action="store_true", help="线上流程：_prep_outer_generator(make_generator())，模型由环境变量决定")
+    ap.add_argument("--no-register", action="store_true", help="不改 demos.json（只出结果、看数）")
     ap.add_argument("--out", type=Path, default=ROOT / "demo" / "local")
     a = ap.parse_args()
     import torch
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    model, _ = load_model(a.model, device)
-    vox = None
-    if a.voxel:
-        from dental_ai.generation import voxel_crown as vc
+    tags = ["效果好", "中等", "偏难"]
+    if a.cases:
+        cids = a.cases
+    else:
+        rows = sorted(json.loads(a.rows.read_text()), key=lambda r: r["cd"])
+        cids = [rows[len(rows) // 10]["case"], rows[len(rows) // 2]["case"], rows[len(rows) * 9 // 10]["case"]]
+    model = vox = generator = outer_gen = None
+    if a.live:
+        import os
 
-        vox = vc.load(a.voxel, device)
-    rows = sorted(json.loads(a.rows.read_text()), key=lambda r: r["cd"])
-    picks = [("效果好", rows[len(rows) // 10]), ("中等", rows[len(rows) // 2]), ("偏难", rows[len(rows) * 9 // 10])]
+        from dental_ai.generation.learned import make_generator
+        from dental_ai.pipeline import _prep_outer_generator
+
+        generator = make_generator(template_dir=os.environ.get("TEMPLATE_DIR"))
+        outer_gen = _prep_outer_generator(generator)
+    else:
+        model, _ = load_model(a.model, device)
+        if a.voxel:
+            from dental_ai.generation import voxel_crown as vc
+
+            vox = vc.load(a.voxel, device)
     entries = []
-    for tag, r in picks:
-        cid = r["case"]
+    for i, cid in enumerate(cids):
+        tag = tags[i] if i < len(tags) else ""
         dest = a.out / "cf" / cid
         if dest.exists():
             shutil.rmtree(dest)
-        info = build(model, a.data / "test" / cid, dest, device, vox)
+        if a.live:
+            info = build_live(generator, outer_gen, a.data / "test" / cid, dest)
+        else:
+            info = build(model, a.data / "test" / cid, dest, device, vox)
         print(json.dumps({"tag": tag, **info}, ensure_ascii=False), flush=True)
+        if a.live:
+            desc = ("FDI 16 Crown Dataset 测试集里真实磨好的 16 号预备体，只有 15、17 和对颌两颗牙（没有整副牙弓）。牙冠用网页同一套线上流程生成："
+                    "坐标系由两颗邻牙和对颌定，外形由扩散生成模型看着预备体、颈缘线、邻牙和对颌出点，再按对颌调咬合；"
+                    "“原始牙”是技师设计的牙冠，可以叠加对比。网页上传要整副牙弓做分割，这几例是离线算好的")
+        else:
+            desc = ("FDI 16 Crown Dataset 测试集里真实磨好的 16 号预备体，只有 15、17 和对颌两颗牙。牙冠外形由线上的"
+                    + ("体素模型（预备体、邻牙、对颌放进 0.16 mm 的体素，逐点精修）" if vox is not None else "形状模型看着邻牙、颈缘线、预备体表面和对颌")
+                    + "生成，“原始牙”是技师设计的牙冠，可以叠加对比。网页流程要整个牙弓，这几例是离线用同一个模型算好的")
         entries.append({
             "id": f"cf16-{cid}", "title": f"局部牙弓：真实 16 预备体（{tag}，和技师牙冠差 {info['vs_technician_mean']:.2f} mm）",
-            "description": "FDI 16 Crown Dataset 测试集里真实磨好的 16 号预备体，只有 15、17 和对颌两颗牙。牙冠外形由线上的"
-                           + ("体素模型（预备体、邻牙、对颌放进 0.16 mm 的体素，逐点精修）" if vox is not None else "形状模型看着邻牙、颈缘线、预备体表面和对颌")
-                           + "生成，“原始牙”是技师设计的牙冠，可以叠加对比。网页流程要整个牙弓，这几例是离线用同一个模型算好的",
-            "precomputed": f"cf/{cid}", "scan": f"cf/{cid}", "labels": True, "jaw": "upper"})
+            "description": desc, "precomputed": f"cf/{cid}", "scan": f"cf/{cid}", "labels": True, "jaw": "upper", "category": "generate"})
+    if a.no_register:
+        return
     p = a.out / "demos.json"
     demos = json.loads(p.read_text()) if p.exists() else []
+    first = next((i for i, d in enumerate(demos) if d["id"].startswith("cf16-")), 3)  # 放回原来的位置
     demos = [d for d in demos if not d["id"].startswith("cf16-")]
-    p.write_text(json.dumps(demos[:3] + entries + demos[3:], ensure_ascii=False, indent=1))
+    p.write_text(json.dumps(demos[:first] + entries + demos[first:], ensure_ascii=False, indent=1))
     print("demos", [d["id"] for d in json.loads(p.read_text())])
 
 

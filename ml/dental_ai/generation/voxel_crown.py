@@ -1022,7 +1022,7 @@ class VoxelRefinedGenerator:
             if not str(tooth.info.get("source", "")).startswith("learned"):
                 raise ValueError("形状模型没出结果（" + str(tooth.info.get("learned_fallback")) + "）")
         lap = float(os.environ.get("VOXEL_LAP", self.lap))
-        rot = canonical_rotation(estimate_arch_frame(ctx.mesh, ctx.labels, ctx.jaw), ctx.jaw)
+        rot = canonical_rotation(estimate_arch_frame(ctx.mesh, ctx.labels, ctx.jaw, antagonist=ctx.antagonist, target=target.fdi), ctx.jaw)
         sign = np.array([-1.0, 1, 1]) if (target.fdi // 10) in (2, 3) else np.ones(3)
         A = rot.T @ np.diag(sign) @ R_DATA  # 世界坐标 @ A = 数据坐标
         to_data = lambda x: np.asarray(x, float) @ A  # noqa: E731

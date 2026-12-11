@@ -682,7 +682,7 @@ class RadialDiffusionGenerator:
             raise ValueError(f"{target.fdi} 的间隙已关闭，不生成")
         if target.fdi % 10 == 8:
             return self._fall(ctx, target, "第三磨牙")
-        rot = canonical_rotation(estimate_arch_frame(ctx.mesh, ctx.labels, ctx.jaw), ctx.jaw)
+        rot = canonical_rotation(estimate_arch_frame(ctx.mesh, ctx.labels, ctx.jaw, antagonist=ctx.antagonist, target=target.fdi), ctx.jaw)
         labels = np.asarray(ctx.labels).copy()
         labels[np.isin(labels, list(ctx.excluded_donors) + [target.fdi])] = 0
         canon = trimesh.Trimesh(np.asarray(ctx.mesh.vertices) @ rot.T, ctx.mesh.faces, process=False)

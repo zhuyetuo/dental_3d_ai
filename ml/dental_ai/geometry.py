@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 
 import numpy as np
 import trimesh
@@ -109,7 +110,166 @@ class ArchFrame:
         return (points - self.origin) @ self.occlusal
 
 
-def estimate_arch_frame(mesh: trimesh.Trimesh, labels: np.ndarray, jaw: Jaw) -> ArchFrame:
+def estimate_arch_frame(mesh: trimesh.Trimesh, labels: np.ndarray, jaw: Jaw, antagonist: trimesh.Trimesh | None = None,
+                        target: int | None = None) -> ArchFrame:
+    """牙弓坐标系。整副牙弓（至少 LOCAL_FRAME_MAX_TEETH 颗、左右两侧都有）用全牙弓的做法；
+    局部牙弓（如只有 16 预备体 + 15、17 + 对颌）退回 local_arch_frame：邻牙定方向、对颌定咬合方向，按牙位标定表校正。
+    antagonist / target 只在局部牙弓时用（target = 要生成的牙；不给就取现存牙中间那颗）。"""
+    n_teeth = len([f for f in np.unique(labels) if f != 0])
+    if n_teeth >= LOCAL_FRAME_MAX_TEETH:
+        try:
+            return full_arch_frame(mesh, labels, jaw)
+        except ValueError as exc:
+            full_err = exc
+    else:
+        full_err = ValueError(f"只有 {n_teeth} 颗牙")
+    try:
+        return local_arch_frame(mesh, labels, jaw, antagonist=antagonist, target=target)
+    except ValueError as exc:
+        raise ValueError(f"牙弓坐标系估不出来：{full_err}；局部坐标系也不行：{exc}") from exc
+
+
+# 少于这么多颗牙就不用全牙弓的做法：牙齿质心拟合平面要牙齿沿牙弓铺开，三五颗牙（几乎共线）拟合出来的法向是乱的
+LOCAL_FRAME_MAX_TEETH = 6
+LOCAL_FRAME_CALIB = Path(__file__).resolve().parent / "local_frame_calib.json"
+_LOCAL_CALIB: dict | None = None
+
+
+def arch_position(fdi: int, jaw: Jaw) -> float:
+    """牙弓上从患者右侧到左侧的位置：右侧 8..1 → −7.5..−0.5，左侧 1..8 → 0.5..7.5。"""
+    right_q, _ = QUADRANTS[jaw]
+    p = int(fdi) % 10
+    return -(p - 0.5) if quadrant(int(fdi)) == right_q else p - 0.5
+
+
+@dataclass
+class LocalFrameRaw:
+    """局部坐标系的原始估计（未按牙位校正）。"""
+
+    target: int
+    kind: str  # "both"：目标牙两侧都有邻牙；"mesial" / "distal"：只有近中 / 远中一侧的邻牙
+    method: str  # "ant"：有对颌（定咬合方向正负）；"normals"：没有对颌，正负按牙龈定
+    center: np.ndarray  # 目标牙顶点质心（目标牙不在网格里时取两侧邻牙质心的中点）
+    along: np.ndarray  # 沿牙弓方向（患者右 → 左）= 两侧邻牙质心连线，单位向量
+    up: np.ndarray  # 咬合方向（未校正，垂直于 along），单位向量
+
+
+def local_frame_raw(mesh: trimesh.Trimesh, labels: np.ndarray, jaw: Jaw, antagonist: trimesh.Trimesh | None = None,
+                    target: int | None = None) -> LocalFrameRaw:
+    """只看目标牙和两侧最近的邻牙（+ 对颌）：
+    - 沿牙弓方向 = 近中侧邻牙质心 → 远中侧邻牙质心（按患者右 → 左排）；只有一侧邻牙时用目标牙质心补另一端；
+    - 咬合方向 = 这几颗牙表面的面积加权法向和（开口曲面的法向和只取决于边界环 = 牙颈 / 颈缘线围成的面，朝牙冠），
+      去掉沿牙弓分量；对颌（附近 15 mm 内的质心方向）只用来定正负。对颌方向本身很散，不直接用：
+      CrownFusion（对颌只有两颗牙）上按平均偏差校正后，法向和离数据集咬合方向 5.8°，对颌方向 11.6°，两者相加 7.2°。"""
+    labels = np.asarray(labels)
+    centroids = tooth_centroids(mesh, labels)
+    teeth = sorted(centroids, key=lambda f: arch_position(f, jaw))
+    if not teeth:
+        raise ValueError("没有牙")
+    if target is None:
+        target = teeth[len(teeth) // 2]
+    target = int(target)
+    tpos = arch_position(target, jaw)
+    before = [f for f in teeth if arch_position(f, jaw) < tpos]
+    after = [f for f in teeth if arch_position(f, jaw) > tpos]
+    lo, hi = (before[-1] if before else None), (after[0] if after else None)
+    if lo is None and hi is None:
+        raise ValueError("目标牙两侧都没有邻牙")
+    if (lo is None or hi is None) and target not in centroids:
+        raise ValueError("目标牙不在网格里、又只有一侧邻牙")
+    p0 = centroids[lo] if lo is not None else centroids[target]
+    p1 = centroids[hi] if hi is not None else centroids[target]
+    along = p1 - p0
+    if np.linalg.norm(along) < 1e-6:
+        raise ValueError("邻牙质心重合")
+    along = along / np.linalg.norm(along)
+    center = centroids[target] if target in centroids else (p0 + p1) / 2
+    window = [f for f in (lo, target, hi) if f is not None and f in centroids]
+
+    sel = np.isin(face_labels(mesh, labels), window)
+    nsum = (np.asarray(mesh.face_normals)[sel] * np.asarray(mesh.area_faces)[sel, None]).sum(axis=0)
+    if np.linalg.norm(nsum) < 1e-9:
+        raise ValueError("牙面法向和为零")
+    nsum = nsum / np.linalg.norm(nsum)
+    vant = None
+    if antagonist is not None and len(antagonist.vertices):
+        c = np.mean([centroids[f] for f in window], axis=0)
+        av = np.asarray(antagonist.vertices)
+        near = av[np.linalg.norm(av - c, axis=1) < 15.0]
+        if len(near) >= 50:
+            vant = near.mean(axis=0) - c
+            vant = vant / max(np.linalg.norm(vant), 1e-9)
+    if vant is not None:  # 法向和朝对颌那边（三角形绕序反了的网格法向朝里，这里一并翻过来）
+        up, method = (nsum if nsum @ vant >= 0 else -nsum), "ant"
+    else:
+        up, method = nsum, "normals"
+        gum = labels == 0
+        if gum.any():  # 牙冠在牙龈的 +up 侧
+            v = np.asarray(mesh.vertices)
+            if (v[~gum] @ up).mean() < (v[gum] @ up).mean():
+                up = -up
+    up = up - (up @ along) * along
+    up = up / np.linalg.norm(up)
+    if lo is not None and hi is not None:
+        kind = "both"
+    else:  # 只有一侧：留下的是近中（离中线近）还是远中的邻牙，两种情况的平均偏差不一样
+        nb = lo if lo is not None else hi
+        kind = "mesial" if abs(arch_position(nb, jaw)) < abs(tpos) else "distal"
+    return LocalFrameRaw(target=target, kind=kind, method=method, center=center, along=along, up=up)
+
+
+def _local_calib(jaw: Jaw, target: int, kind: str, method: str) -> dict:
+    """牙位标定表（scripts/calib_local_frame.py 在整副牙弓 + 对颌上算的平均偏差）。没有这颗牙就取同象限最近的牙位。"""
+    global _LOCAL_CALIB
+    if _LOCAL_CALIB is None:
+        import json
+
+        _LOCAL_CALIB = json.loads(LOCAL_FRAME_CALIB.read_text()) if LOCAL_FRAME_CALIB.exists() else {}
+    table = _LOCAL_CALIB.get("table", {})
+    q, p = divmod(int(target), 10)
+    # 有 CrownFusion 标定（上颌 16：真实局部牙弓，也是扩散 / 体素模型训练用的数据坐标）就用它；26 按左右镜像换算
+    # （沿牙弓方向镜像后反向：近远中偏角、左右方向角、沿牙弓的偏移变号，颊舌偏角和其余偏移不变）
+    cf = _LOCAL_CALIB.get("cf_table", {})
+    for k in (kind, "both"):
+        row = cf.get(f"{jaw}/{target}/{k}/{method}")
+        if row is not None:
+            return row
+        twin = cf.get(f"{jaw}/{mirror(int(target))}/{k}/{method}")
+        if twin is not None:
+            o = twin["origin"]
+            return {**twin, "md": -twin["md"], "theta": -twin["theta"], "origin": [-o[0], o[1], o[2]]}
+    for dp in sorted(range(-8, 9), key=abs):
+        for k in (kind, "both"):
+            row = table.get(f"{jaw}/{q * 10 + p + dp}/{k}/{method}")
+            if row is not None and 1 <= p + dp <= 8:
+                return row
+    raise ValueError(f"局部坐标系标定表里没有 {jaw} {target}（{LOCAL_FRAME_CALIB.name}）")
+
+
+def local_arch_frame(mesh: trimesh.Trimesh, labels: np.ndarray, jaw: Jaw, antagonist: trimesh.Trimesh | None = None,
+                     target: int | None = None) -> ArchFrame:
+    """局部牙弓（只有目标牙 + 两侧邻牙 + 对颌）的牙弓坐标系：local_frame_raw 的原始方向，按牙位标定表校正：
+    咬合方向加上平均颊舌 / 近远中偏角（全牙弓的咬合平面法向和单颗牙附近的方向本来就差一个随牙位变的角，Wilson / Spee 曲线），
+    左右方向 = 沿牙弓方向在咬合平面里转该牙位的平均角度，正中矢状面上的点 = 目标牙质心 + 该牙位的平均偏移。
+    16 / 26 按 CrownFusion 的数据坐标标定（模型训练用的口径；它的左右方向几乎垂直于 15→17，和整副牙弓的口径差约 17°），
+    其他牙位按 Bite2Text 整副牙弓标定。留出验证见 scripts/calib_local_frame.py 的输出。"""
+    r = local_frame_raw(mesh, labels, jaw, antagonist=antagonist, target=target)
+    cal = _local_calib(jaw, r.target, r.kind, r.method)
+    e2 = np.cross(r.up, r.along)
+    up = r.up + np.tan(np.radians(cal["bl"])) * e2 + np.tan(np.radians(cal["md"])) * r.along
+    up = up / np.linalg.norm(up)
+    a = r.along - (r.along @ up) * up
+    a = a / np.linalg.norm(a)
+    e2 = np.cross(up, a)
+    th = np.radians(cal["theta"])
+    lateral = np.cos(th) * a + np.sin(th) * e2
+    o = cal["origin"]
+    origin = r.center + o[0] * a + o[1] * e2 + o[2] * up
+    return ArchFrame(origin=origin, occlusal=up, lateral=lateral)
+
+
+def full_arch_frame(mesh: trimesh.Trimesh, labels: np.ndarray, jaw: Jaw) -> ArchFrame:
+    """整副牙弓：牙齿质心拟合咬合平面，左右同名牙对定正中矢状面。"""
     centroids = tooth_centroids(mesh, labels)
     if len(centroids) < 3:
         raise ValueError("牙齿数量太少，无法估计牙弓坐标系")

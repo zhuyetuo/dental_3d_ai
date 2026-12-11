@@ -451,7 +451,7 @@ class SdfCrownGenerator:
 
         if self._model is None:
             self._model = load_sdf_model(self.model_path, "cuda")
-        rot = canonical_rotation(estimate_arch_frame(ctx.mesh, ctx.labels, ctx.jaw), ctx.jaw)
+        rot = canonical_rotation(estimate_arch_frame(ctx.mesh, ctx.labels, ctx.jaw, antagonist=ctx.antagonist, target=target.fdi), ctx.jaw)
         sign = np.array([-1.0, 1.0, 1.0]) if (target.fdi // 10) in (2, 3) else np.ones(3)
         A = rot.T @ np.diag(sign) @ R_DATA
         to_data = lambda x: np.asarray(x, float) @ A  # noqa: E731
