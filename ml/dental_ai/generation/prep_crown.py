@@ -680,6 +680,22 @@ def _signed_thickness(points: np.ndarray, inner: trimesh.Trimesh, edge_margin: f
     return (t, nrm) if return_normals else t
 
 
+def _occlusal_room(inner: trimesh.Trimesh, antagonist: trimesh.Trimesh, up: np.ndarray, min_area: float = 0.05) -> float | None:
+    """冠内表面（预备体 + 粘接间隙）到对颌的最小空间（mm，三维真实距离；负数 = 数据里预备体已经和对颌重叠）。
+    冠内表面按面积均匀采样，量每点到对颌的有符号距离，取“面积至少 min_area mm² 的那一小块”的值（去掉个别采样噪点，
+    但不能用固定百分位：F5433 15 号预备体邻面留了一条没磨到的薄边，只占 0.19 mm²，第 0.5 百分位直接把它丢了，提示没报）。"""
+    from ..crown_quality import signed_distance_to_surface
+
+    n = 40_000
+    pts = np.asarray(trimesh.sample.sample_surface(inner, n, seed=5)[0], float)
+    d, _ = signed_distance_to_surface(pts, antagonist, cutoff=4.0)
+    d = d[np.isfinite(d)]
+    if len(d) < 20:
+        return None
+    k = max(1, int(np.ceil(min_area / max(float(inner.area), 1e-6) * n)))
+    return float(np.sort(d)[min(k, len(d) - 1)])
+
+
 def generate_prep_crown(
     mesh: trimesh.Trimesh,
     labels: np.ndarray,
@@ -1029,6 +1045,18 @@ def generate_prep_crown(
         after = _signed_thickness(outer.vertices[far], inner) if far.any() else np.array([np.inf])
     if np.isfinite(after).any() and float(np.min(after)) < prefs.crown_thickness - 0.05:
         warnings.append(f"{fdi} 咬合空间不够：最薄处 {float(np.min(after)):.2f} mm，低于设定的 {prefs.crown_thickness:.2f} mm（预备体咬合面要多磨一些）")
+    occl_room = None
+    if antagonist is not None:
+        try:
+            occl_room = _occlusal_room(inner, antagonist, np.asarray(up, dtype=float))
+        except Exception:  # noqa: BLE001 — 只是提示，量不出来不影响出冠
+            occl_room = None
+        need = prefs.crown_thickness + prefs.prep_occlusion_distance
+        # 冠厚优先：磨得不够时冠不会变薄、而是顶到对颌，上面“最薄处”的提示报不出来，这里直接量预备体到对颌的空间
+        if occl_room is not None and occl_room < need - 0.1 and not any("咬合空间不够" in w for w in warnings):
+            warnings.append(f"{fdi} 预备体咬合面磨得不够：离对颌最近只有 {occl_room:.2f} mm，冠厚 {prefs.crown_thickness:.2f} + "
+                            f"咬合间隙 {prefs.prep_occlusion_distance:.2f} 需要 {need:.2f} mm；牙冠保了厚度，会顶到对颌"
+                            f"（建议预备体再磨约 {need - occl_room:.1f} mm，或上机后调咬合）")
     warnings += contact_warnings
 
     # 4. 缝合：外表面法向朝外，组织面翻转（实体的外法向在组织面上指向预备体）
@@ -1073,5 +1101,6 @@ def generate_prep_crown(
         "printable": printable,
         "rebuild": rebuild_info,
         **occlusion,
+        "occlusal_room": occl_room,
     }
     return PrepCrown(fdi=fdi, mesh=crown, info=info, warnings=warnings, die=die)

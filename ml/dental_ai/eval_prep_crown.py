@@ -18,6 +18,8 @@ import json
 import tempfile
 from pathlib import Path
 
+import os
+
 import numpy as np
 import trimesh
 from scipy.spatial import cKDTree
@@ -73,6 +75,9 @@ def _one(args) -> list[dict]:
         mesh, lab = meshes[jaw], labels[jaw]
         present = {int(f) for f in np.unique(lab) if f}
         cand = sorted(f for f in present if f % 10 in (4, 5, 6) and f - 1 in present and f + 1 in present)
+        _ct = __import__("os").environ.get("CARD_TEETH")  # 只评这些牙位（如 16,26）
+        if _ct:
+            cand = [f for f in cand if f in {int(x) for x in _ct.split(",")}]
         try:
             up = estimate_arch_frame(mesh, lab, jaw).occlusal
         except ValueError:
@@ -94,6 +99,9 @@ def _one(args) -> list[dict]:
                 truth = truth[np.argsort(np.arctan2((truth - c) @ ay, (truth - c) @ ax))]
                 moved = np.linalg.norm(np.asarray(prep.vertices) - np.asarray(mesh.vertices), axis=1) > 1e-6
                 prep_pts = np.asarray(prep.vertices)[moved]  # 磨过的面（颈缘线以上的预备体）
+                from .synthetic import prep_spike_faces
+
+                prep_spikes = prep_spike_faces(mesh.vertices, prep, lab, fdi, up)  # 模拟预备体自带的毛刺（测试数据缺陷，不是牙冠的问题）
                 # 原来的牙只取颈缘线以上：外形只比这部分
                 rv = np.asarray(real.vertices)
                 hm = float(np.median(truth @ up))
@@ -125,7 +133,8 @@ def _one(args) -> list[dict]:
                     extra = {"margin_mean": float((d1.mean() + d2.mean()) / 2), "margin_p95": float(np.percentile(np.concatenate([d1, d2]), 95)),
                              "gap_median": float(np.median(sd)) if len(sd) else None, "gap_p95": float(np.percentile(sd, 95)) if len(sd) else None,
                              "into_prep_rate": float((sd < -0.02).mean()) if len(sd) else None,
-                             "source": done[fdi].get("source"), "min_thickness": done[fdi].get("min_thickness_mm")}
+                             "source": done[fdi].get("source"), "min_thickness": done[fdi].get("min_thickness_mm"),
+                             "occl_room": done[fdi].get("occlusal_room"), "prep_spikes": prep_spikes}
                     pr = done[fdi].get("printable") or {}  # 出口可打印检查（prep_crown 里算的）
                     extra.update({"printable": pr.get("printable"), "outer_folds_off": pr.get("outer_folds_off_margin"),
                                   "outer_folds": pr.get("outer_folds"), "components": pr.get("components")})

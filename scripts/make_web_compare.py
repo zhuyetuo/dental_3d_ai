@@ -218,7 +218,8 @@ def fnum(r, k):
 
 def card_metrics(r: dict) -> dict:
     m = {"rmse": fnum(r, "ref_rmse"), "occl": fnum(r, "occl_clearance"), "mes": fnum(r, "mesial_gap"), "dis": fnum(r, "distal_gap"),
-         "thick": fnum(r, "min_thickness"), "printable": r.get("printable") == "True", "source": r.get("source", "")}
+         "thick": fnum(r, "min_thickness"), "printable": r.get("printable") == "True", "source": r.get("source", ""),
+         "room": fnum(r, "occl_room"), "prep_spikes": int(fnum(r, "prep_spikes") or 0)}
     return {k: (round(v, 3) if isinstance(v, float) else v) for k, v in m.items()}
 
 

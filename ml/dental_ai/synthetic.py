@@ -793,3 +793,19 @@ def simulate_preparation_v2(
     if return_labels:
         return mesh, truth_pts, labels
     return mesh, truth_pts
+
+
+def prep_spike_faces(original_vertices: np.ndarray, prep: trimesh.Trimesh, labels: np.ndarray, fdi: int, up: np.ndarray,
+                     min_span: float = 1.0) -> int:
+    """模拟预备体上的毛刺三角形数：本牙相关、一个顶点磨过一个没动、竖直方向拉长超过 min_span（mm）的面。
+    来源：分割把牙面上一小块标成牙龈、或邻面靠近邻牙的薄条没磨到，留在原高度，和磨低了的点连成竖着的长条三角形；
+    生成的牙冠要包住它，就会在那里鼓出毛刺。真实预备体（医生磨的）没有这种东西，评分卡和对比页用它标出“毛刺来自测试数据”。
+    （12-11 试过在模拟里去掉：牙冠对预备体细节太敏感，整体偏差反而变大，所以只标不改。）"""
+    V1 = np.asarray(prep.vertices)
+    F = np.asarray(prep.faces)
+    up = np.asarray(up, float) / np.linalg.norm(up)
+    mv = np.linalg.norm(V1 - np.asarray(original_vertices), axis=1) > 1e-6
+    hz = V1[F] @ up
+    sp = (labels[F] == fdi).any(1) & mv[F].any(1) & ~mv[F].all(1) & (hz.max(1) - hz.min(1) > min_span)
+    return int(sp.sum())
+
