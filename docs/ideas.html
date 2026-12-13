@@ -18,7 +18,7 @@ td.w{white-space:normal;min-width:240px}
 <a href="https://github.com/zhuyetuo/dental_3d_ai">代码仓库</a></div></nav>
 <div class="wrap">
   <header>
-    <div class="eyebrow">还没做 / 做了一半 / 要很久才见效 · 更新于 2026-12-01</div>
+    <div class="eyebrow">还没做 / 做了一半 / 要很久才见效 · 更新于 2026-12-13</div>
     <h1>想法清单</h1>
     <p class="lead">先把手上的做完，再回来这里挑。每条写清楚：为什么值得做、现在到哪一步、要多少训练时间或什么数据。
     <span class="state mid">进行中</span> <span class="state">待做</span> <span class="state bad">缺数据</span> <span class="state ok">做完了（移到来时路）</span></p>
@@ -45,14 +45,30 @@ td.w{white-space:normal;min-width:240px}
   </section>
 
   <section>
+    <h2>窄预备体与模拟校准（12-13 新增）</h2>
+    <p class="note">12-13 发现：评分卡用的模拟预备体太宽太圆，按真实预备体校准后，现网模型误差 0.277 → 0.451 mm，前磨牙牙冠颊舌方向窄 1–1.5 mm（跟着预备体缩）。下面是由此引出的想法。</p>
+    <div class="scroll"><table>
+      <tr><th>想法</th><th>状态</th><th>为什么 / 现在到哪</th><th>代价</th></tr>
+      <tr><td><b>用校准模拟重训形状模型 + 扩散模型</b></td><td><span class="state mid">进行中（12-13）</span></td><td class="w">形状模型训练时颈缘线输入一直是天然牙颈线，只有 16 号见过真实预备体；新造约 2,400 个后牙样本（颈缘线、预备体表面来自校准模拟）。扩散模型的旧模拟数据换成校准模拟数据，配方同增强版。训完在新旧两种模拟上各跑评分卡，拆开看形状 / 扩散各贡献多少</td><td class="cost">扩散约 4 小时 + 形状约 1.5 小时 + 评分卡约 6 小时</td></tr>
+      <tr><td>形状模型：训练时颈缘线随机内缩 / 外扩</td><td><span class="state">待做</span></td><td class="w">形状模型按颈缘线大小定牙冠大小，窄预备体上牙冠跟着缩。训练时给颈缘线加大小和形状扰动（目标牙冠不变），让模型学到“颈缘窄 ≠ 牙冠小”，牙冠大小更多看邻牙间隙和对颌。重训结果不够时先试这个</td><td class="cost">改采样 + 重训约 1.5 小时</td></tr>
+      <tr><td>模拟还差：颈缘上 2 mm 短轴方向收得不够</td><td><span class="state">待做</span></td><td class="w">校准后颈缘上 2 mm 处宽 / 颈缘宽 0.92，真实 0.75；给补出来的邻面加收敛角几乎没起作用，原因在别处（可能是颊舌面的磨除方向或去倒凹那步）。另外磨牙颈缘整体比真实小 15–20%，可能是真实数据和模拟用的不是同一批人，需要同一批人的真实预备体才能分清</td><td class="cost">查原因半天；同批数据缺</td></tr>
+      <tr><td>评分卡口径固定：比较范围不随模拟变</td><td><span class="state">待做（优先）</span></td><td class="w">评分卡只比颈缘线以上的真牙，排龈后颈缘线更低，比的范围从约 5.8 mm 高变成 7.7 mm，换模拟后数字有一部分是尺子变了。加一组固定口径：按原牙龈线以上算，或分“咬合 1/3 / 中 1/3 / 颈 1/3”分别报</td><td class="cost">半天</td></tr>
+      <tr><td>评分卡自动筛掉分割错误的病例</td><td><span class="state">待做</span></td><td class="w">F5433 15 的“真牙”近远中 14.5 mm，是两颗前磨牙被分成了一颗，换模拟后它是唯一“变好”的牙。按牙位查真牙尺寸（近远中、高度超出正常范围就标出来、不进平均）</td><td class="cost">2 小时</td></tr>
+      <tr><td>生成器对预备体小缺陷不敏感</td><td><span class="state">待做</span></td><td class="w">模拟预备体上的毛刺（牙龈小岛、没磨到的邻面窄条）会被牙冠跟着包出刺；在模拟里去掉它们反而让牙冠整体变差，说明生成器太跟着预备体细节走。训练时给预备体加小噪声 / 局部平滑 / 随机小凸起增强</td><td class="cost">改增强 + 重训</td></tr>
+      <tr><td>窄预备体上的扩散采样：多次采样按尺寸挑</td><td><span class="state">待做</span></td><td class="w">扩散每次结果不同。窄预备体上可多采几次，按“牙冠宽度和邻牙间隙是否吻合 + 咬合 + 邻接”挑一颗；和下面“一次生成多颗挑一颗”合并做</td><td class="cost">推理时间 × 采样数</td></tr>
+      <tr><td>其他牙位的真实预备体评测集</td><td><span class="state bad">缺数据</span></td><td class="w">真实预备体 + 技师牙冠只有 16 号（CrownFusion）；前磨牙恰恰是这次变差最多的。要 14 / 15 / 24 / 25 / 下颌牙位各几十例，才能不靠模拟判断</td><td class="cost">数据</td></tr>
+    </table></div>
+  </section>
+
+  <section>
     <h2>牙冠生成</h2>
     <div class="scroll"><table>
       <tr><th>想法</th><th>状态</th><th>为什么 / 现在到哪</th><th>代价</th></tr>
       <tr><td>出口体积法重建（<code>PREP_REBUILD=vol</code>）</td><td><span class="state ok">做完了（11-30）</span></td><td class="w">0.06 mm GPU 三轴射线奇偶体素化 + 精确 3D EDT + CSG 保厚 + 亏格 0 稀疏 Surface Nets + 精确颈缘衔接。60 人 107 牙可打印 94.4%、磨牙 27/27 (100%)、体素路 11/11 (100%)、水密/厚度 100%，已默认上线</td><td class="cost">已完成</td></tr>
-      <tr><td>9 通道残差直线流模型（D + 颈缘 + 邻牙 + 对颌 + 高频损失）</td><td><span class="state ok">做完了（12-01）</span></td><td class="w">修复 <code>flow_sample</code> 残差 bug 并解锁 9 通道联合条件，训出方案 A（<code>radial_exp3_dmrf.pt</code>，60 人 <code>ref_rmse 0.417→0.408</code>，前磨牙 33 好/0 差，磨牙 100% 零翻折，已上线）与方案 B（<code>radial_exp4_tech.pt</code>，融合 9510 例技师牙冠，<code>cf_val</code> 降 40%、近中无接触 40%→36%，备用可切）</td><td class="cost">已完成</td></tr>
-      <tr><td>体积法 SDF 内部做轻微邻接补偿（不破零翻折）</td><td><span class="state">待做（优先）</span></td><td class="w">实验 1 证明重建后拉网格虽能把无接触率从 39% 降到 28%，但会引入个别翻折。下一步直接把邻牙距离场送进 <code>volumetric.py</code> 的 <code>phi_outer</code>（提取表面之前在接触区微调 +0.04 mm），既降无接触率又保持 100% 零翻折</td><td class="cost">半天</td></tr>
-      <tr><td>方案 B（技师微调模型）边缘微小翻折消除</td><td><span class="state">待做（优先）</span></td><td class="w">方案 B（<code>radial_exp4_tech.pt</code>）在 60 人上邻接明显更好（磨牙近中无接触 22% / 压进 4%）且更贴技师风格，但多了 4 颗 1–9 处颈缘附近翻折（90% vs 93.5%）。查清这 4 颗翻折位置并在 <code>volumetric.py</code> 切口/平滑里消掉后，可直接切方案 B 上线</td><td class="cost">半天</td></tr>
-      <tr><td>端到端 3D 神经 SDF 生成器（<code>sdf_crown.py</code>）升级到 128³ + 全牙位</td><td><span class="state mid">部分完成（12-01）</span></td><td class="w">实验 5 已验证 96³ 3D ResUNet 从预备体/邻牙/对颌 EDT 0.05 秒直出 <code>watertight=True, euler=2</code> 流形网格（<code>val_near_l1 = 0.172 mm</code>，<code>val_vol_iou = 0.855</code>），但 96³ 无形状锚点在 16/26 上偏高、近中压进。下一步：升级到 128³、输入加入 <code>toothgen_ctx</code> 粗形状 SDF 通道、用 Bite2Text 补齐全牙位 3D SDF 缓存</td><td class="cost">2–3 天</td></tr>
+      <tr><td>9 通道残差直线流模型（D + 颈缘 + 邻牙 + 对颌 + 高频损失）</td><td><span class="state bad">上线后撤回（12-02）</span></td><td class="w"><b>12-02：在 30 例真实病例上比 11-29 那版体素路差很多（轮廓 0.313 vs 0.176 mm），按用户要求换回。</b>修复 <code>flow_sample</code> 残差 bug 并解锁 9 通道联合条件，训出方案 A（<code>radial_exp3_dmrf.pt</code>，60 人 <code>ref_rmse 0.417→0.408</code>，前磨牙 33 好/0 差，磨牙 100% 零翻折，已上线）与方案 B（<code>radial_exp4_tech.pt</code>，融合 9510 例技师牙冠，<code>cf_val</code> 降 40%、近中无接触 40%→36%，备用可切）</td><td class="cost">已完成</td></tr>
+      <tr><td>体积法 SDF 内部做轻微邻接补偿（不破零翻折）</td><td><span class="state ok">做完了（12-02 – 03）</span></td><td class="w"><b>12-02 – 03：邻接按真实三维距离收 + 网格回量 + 精确量法，真实 30 例缝 &gt; 0.05 mm 1 → 0，可打印 30/30（见来时路）。</b>实验 1 证明重建后拉网格虽能把无接触率从 39% 降到 28%，但会引入个别翻折。下一步直接把邻牙距离场送进 <code>volumetric.py</code> 的 <code>phi_outer</code>（提取表面之前在接触区微调 +0.04 mm），既降无接触率又保持 100% 零翻折</td><td class="cost">半天</td></tr>
+      <tr><td>方案 B（技师微调模型）边缘微小翻折消除</td><td><span class="state">不做了（12-02）</span></td><td class="w"><b>残差流这条路 12-02 撤回，后牙 12-10 改走扩散生成，这条不再需要。</b>方案 B（<code>radial_exp4_tech.pt</code>）在 60 人上邻接明显更好（磨牙近中无接触 22% / 压进 4%）且更贴技师风格，但多了 4 颗 1–9 处颈缘附近翻折（90% vs 93.5%）。查清这 4 颗翻折位置并在 <code>volumetric.py</code> 切口/平滑里消掉后，可直接切方案 B 上线</td><td class="cost">半天</td></tr>
+      <tr><td>端到端 3D 神经 SDF 生成器（<code>sdf_crown.py</code>）升级到 128³ + 全牙位</td><td><span class="state bad">试过，不部署（12-04）</span></td><td class="w"><b>12-04：修好真值内外标反后重训 128³ 两版，30 例真实病例都比线上差（剖面 0.59 vs 0.26 mm，窝沟被抹平，可打印 25/30）。要再做得加形状锚点。</b> 实验 5 已验证 96³ 3D ResUNet 从预备体/邻牙/对颌 EDT 0.05 秒直出 <code>watertight=True, euler=2</code> 流形网格（<code>val_near_l1 = 0.172 mm</code>，<code>val_vol_iou = 0.855</code>），但 96³ 无形状锚点在 16/26 上偏高、近中压进。下一步：升级到 128³、输入加入 <code>toothgen_ctx</code> 粗形状 SDF 通道、用 Bite2Text 补齐全牙位 3D SDF 缓存</td><td class="cost">2–3 天</td></tr>
       <tr><td>实体 3D 打印 / 切削试戴验证 + 多牙位真实技师数据采集</td><td><span class="state bad">需人工 / 临床</span></td><td class="w">数字指标已达可打印水平，需拿导出的 STL 实体打印/切削套在石膏/树脂模型上检查边缘密合、就位阻力与邻接松紧；同时需从合作技工所收集前磨牙/下颌磨牙/前牙的“真实预备体 + 技师牙冠”配对数据（200–500 例）突破风格与咬合上限</td><td class="cost">临床配合</td></tr>
       <tr><td><b>体素粗到细（照 VBCD 改结构）</b></td><td><span class="state mid">进行中（11-25）</span></td><td class="w">预备体 / 邻牙 / 对颌放进 128³ 体素（20 mm、0.156 mm 一格），3D 残差 U-Net 出牙冠表面占据 + 法向，表面体素再逐点精修（亚体素偏移 + 法向）。
       VBCD 代码不完整（导入的文件不存在、颈缘标记读成了曲率、裁剪中心用的是技师牙冠包围盒 = 真值），我们按论文结构自己实现：中心改用预备体包围盒、输入分 3 个通道。目标：真实预备体 CD-L2 0.404 → 0.353 以下</td><td class="cost">缓存 + 代码 1 天，训练每轮约 10–20 分钟</td></tr>
@@ -67,7 +83,7 @@ td.w{white-space:normal;min-width:240px}
       <tr><td>小规模盲评（技师 / 牙医）</td><td><span class="state">以后</span></td><td class="w">几何指标只衡量“像不像这一位技师”，真值不唯一。CrownGen：26 例、2 位牙医、1–3 分，事先定非劣效边际 −0.10。我们可以拿网页示例做 20–30 例盲评</td><td class="cost">要找人</td></tr>
       <tr><td><b>真实预备体数据（FDI 16 Crown Dataset）用到底</b></td><td><span class="state">进行中（11-24）</span></td><td class="w">形状模型在 9513 例技师牙冠上训过，测试集误差 0.23 mm、CD-L2 0.425 mm（CrownFusion 0.412、VBCD 0.353）。接下来：
       ① 咬合面细节（11-24 做了第一版：扩散残差 + 只叠 0.4 mm 以下细节，幅度 61% → 88%，但沟浅、碎、位置不对；11-24 第二轮：预备体表面不带沟的信息；8 次平均位置更准但沟变平，逐像素生成到顶了。11-24 第三轮：技师牙冠细节库，沟连贯了但浅、走向不对，数字和扩散一样。三种办法都没超过形状模型自身的位置相关，这条线先停；以后要么等更强的条件信息（对颌牙尖的位置决定窝的位置），要么接受“像牙但不是这颗牙”的细节）；② 评分卡加 CrownFusion 的咬合指标（对颌最近 10% 距离、穿入数和面积）；③ 和 Teeth3DS / 咬合口扫混着训，看能不能一个模型同时管缺牙和预备体、别的牙位也受益；
-      ④ 用 1.1 万个真实预备体统计聚合角、磨除量、肩台形状，校准预备体模拟（再推到全部牙位）；⑤ 网页流程里接上（现在这个模型只训了 16 号、只看两颗邻牙）</td><td class="cost">各半天到一天</td></tr>
+      ④ 用 1.1 万个真实预备体统计聚合角、磨除量、肩台形状，校准预备体模拟（再推到全部牙位）——<b>12-04 做了 v2，12-13 后牙按真实代型校准完（误差 1.32 → 0.58）；前牙没校准</b>；⑤ 网页流程里接上（现在这个模型只训了 16 号、只看两颗邻牙）</td><td class="cost">各半天到一天</td></tr>
       <tr><td><b>用 exocad 牙库改善咬合面细节</b></td><td><span class="state">做了一半</span></td><td class="w">162 套设计级牙形（11-16 新数据）。做法：形状模型的模板换成牙库牙形；扩散模型补细节时在牙库上训练 / 微调；
       加一个“检索 + 拟合”的对照方法（和 exocad 自己的做法一样）；新指标“和最像的设计级牙形差多少”。<br>11-16 已做：库牙对齐到真牙造“设计风格”样本、扩散模型加风格类别，指标小幅变好但沟没明显变深。11-17：风格引导 w=4 + 抹平 0.8、训练加细节损失，窝沟深度 1.92 → 1.97（真牙 2.00），已换成网页默认。检索 + 移植库牙试过，对不上位置，不做。11-17：引导已蒸馏进模型（一遍出效果）；形状模型换库牙模板试过，明显变差，不做</td><td class="cost">牙库导出半天；训练几小时</td></tr>
       <tr><td><b>末端牙咬合调整后仍穿入对颌</b></td><td><span class="state ok">已解决（11-17）</span></td><td class="w">末端牙模型上线后，咬合调整后仍穿入对颌 &gt;0.1 mm 的从 5.9% 升到 13.7%（形状模型时代的末端牙更矮）。
@@ -91,10 +107,10 @@ td.w{white-space:normal;min-width:240px}
       TeethSplineSeg 的预处理：原来单进程逐个做最远点采样（每个扫描 9 秒），改成 16 个进程同时用 GPU。还可以做：批量矩阵版最远点采样（几十个扫描一起，每个约 0.8 秒）</td><td class="cost">剩下的半天</td></tr>
       <tr><td>一次生成多颗，按邻牙 / 对颌贴合挑一颗</td><td><span class="state">待做</span></td><td class="w">扩散每次结果不同；评分卡本身就能当挑选标准。改动小</td><td class="cost">推理时间 × 采样数</td></tr>
       <tr><td>图边缘（邻面）的小缺口</td><td><span class="state">待做</span></td><td class="w">形状模型+扩散 个别牙在邻面出现缺口（报告图里的 34）。可以在边缘区域多保留形状模型的形状</td><td class="cost">小</td></tr>
-      <tr><td>生成模型升级：Flow Matching + DiT，形状潜空间</td><td><span class="state">待做</span></td><td class="w">现在的扩散是 DDPM + U-Net + 2D 径向图（约 2021–22 年的配置）。换成 Flow Matching（采样步数少）+ Transformer 去噪网络，表示换成 3D 形状潜空间（窝沟分辨率更高）；或者在 TRELLIS / Hunyuan3D 这类大模型权重上微调。见业界进展页</td><td class="cost">重写模型 + 重训，几天；大模型微调需要更多显存</td></tr>
+      <tr><td>生成模型升级：Flow Matching + DiT，形状潜空间</td><td><span class="state ok">做完了（12-10 上线）</span></td><td class="w"><b>12-06 – 10：点集形状编码器（验证 0.071 mm）+ 条件流匹配 DiT，咬合面微调 + 就位后后牙上线：形状 RMSE 26 好 / 9 差、窝误差 0.92 → 0.66 mm。还差：咬合面位置不如体素模型准（0.21 vs 0.10 mm），窄预备体上牙冠偏小（见上节）。</b>现在的扩散是 DDPM + U-Net + 2D 径向图（约 2021–22 年的配置）。换成 Flow Matching（采样步数少）+ Transformer 去噪网络，表示换成 3D 形状潜空间（窝沟分辨率更高）；或者在 TRELLIS / Hunyuan3D 这类大模型权重上微调。见业界进展页</td><td class="cost">重写模型 + 重训，几天；大模型微调需要更多显存</td></tr>
       <tr><td>窝沟更深、更细</td><td><span class="state">待做</span></td><td class="w">所有模型的窝沟都比真牙浅。径向图中心分辨率低：换成以咬合面为中心的高度图，或多视角深度图</td><td class="cost">换表示要重做缓存 + 重训</td></tr>
       <tr><td>评分卡做成可微的损失</td><td><span class="state">部分</span></td><td class="w">“外形 + 间隙损失”试验 直接加进损失失败了（撑大牙冠）。改成扩散采样时的引导（guidance），不改训练</td><td class="cost">中</td></tr>
-      <tr><td>复现 CrownGen / ToothCraft，在我们的评分卡上比</td><td><span class="state">待做</span></td><td class="w">CrownGen 有代码和示例数据，ToothCraft 有权重。用同一套评分卡比，才知道我们到底处在什么位置</td><td class="cost">各 1–2 天</td></tr>
+      <tr><td>复现 CrownGen / ToothCraft，在我们的评分卡上比</td><td><span class="state mid">一半（12-04）</span></td><td class="w"><b>12-04 ToothCraft 用公开权重跑了 30 例真实病例：只把预备体略加厚还回来、不补牙冠（整冠预备体超出它的训练分布），30/30 例线上更好。CrownGen 还没做。</b>CrownGen 有代码和示例数据，ToothCraft 有权重。用同一套评分卡比，才知道我们到底处在什么位置</td><td class="cost">各 1–2 天</td></tr>
       <tr><td>第三磨牙生成</td><td><span class="state">待做</span></td><td class="w">现在交给几何方法兜底</td><td class="cost">小</td></tr>
       <tr><td>用技工设计的牙冠当真值</td><td><span class="state bad">缺数据（有 1 例）</span></td><td class="w">现在的真值是天然牙，不是修复体设计（DMC、MADCrowner 都用技工设计）。要和技工所合作拿数据</td><td class="cost">数据</td></tr>
       <tr><td>多颗相邻缺牙一起生成</td><td><span class="state">待做</span></td><td class="w">exocad 3.3 已支持 3 颗相邻后牙；CrownGen 一次出多颗</td><td class="cost">中</td></tr>
@@ -147,6 +163,7 @@ td.w{white-space:normal;min-width:240px}
       <b>先用天然牙冠把外形做好、把流程铺通</b>；有了“预备体 + 技工设计牙冠”的数据后，外形模型微调几小时即可，颈缘线模型接进整颌流程</td><td class="cost">数据；有数据后几小时到一天</td></tr>
       <tr><td>导出 → 打印全流程打通</td><td><span class="state">待做</span></td><td class="w">现在已能导出封闭 STL。下一步：按打印要求检查（壁厚、封闭、法向），试打一颗（光敏树脂打印临时冠 / 永久冠树脂，或交给氧化锆切削）</td><td class="cost">小</td></tr>
       <tr><td>预备体牙冠的评分卡（边缘密合、内部适合、最小厚度）</td><td><span class="state bad">缺数据</span></td><td class="w">带预备体的整颌口扫只有 5 个</td><td class="cost">数据</td></tr>
+      <tr><td>前牙预备体牙冠可打印</td><td><span class="state bad">暂停，等真实前牙预备体（12-05）</span></td><td class="w">含前牙的体素模型形状更准（0.65 → 0.56 mm），但前牙牙冠大多外表面翻边、不可打印。追了 4 轮颈缘缝合 / 出龈收拢都没解决：前牙邻面颈缘陡，离颈缘 0.75 mm 内就要长到满冠厚。模拟的前牙预备体和真实差多少还不知道，等有真实病例再调；或换缝合方式：颈缘带不切等值面，按出龈轮廓显式生成</td><td class="cost">数据；之后 1–2 天</td></tr>
     </table></div>
   </section>
 
