@@ -19,7 +19,7 @@ td.w{white-space:normal;min-width:260px}
 <a href="https://github.com/zhuyetuo/dental_3d_ai">代码仓库</a></div></nav>
 <div class="wrap">
   <header>
-    <div class="eyebrow">学术界 + 产业界 · 持续跟踪 · 更新于 2026-12-13</div>
+    <div class="eyebrow">学术界 + 产业界 · 持续跟踪 · 更新于 2026-12-15</div>
     <h1>这个方向走到哪了：里程碑和最新进展</h1>
     <p class="lead">分割、牙冠生成、颈缘线三条线，按年份记学术界的代表工作和产业界的产品节点；最后和我们自己的数字放在一起比。
     每次大的迭代前查一遍新论文，每月做一次全面更新。厂商数字都是厂商自己说的，单独标出。</p>
@@ -78,6 +78,9 @@ td.w{white-space:normal;min-width:260px}
       <tr><td>2026-12-01</td><td>自研里程碑</td><td>9 通道残差直线流（方案 A / B）+ 端到端 3D 神经 SDF 原型</td><td class="w">完成 5 组生成架构成对实验；9 通道残差 Rectified Flow（<code>radial_exp3_dmrf.pt</code>）60 人 <code>ref_rmse 0.417 → 0.408 mm</code>（36 好/1 差，前磨牙 33/0）上线；融合 9510 例技师牙冠微调版（<code>radial_exp4_tech.pt</code>）技师验证误差降 40%；96³ 端到端 3D 神经 SDF（<code>sdf_crown.py</code>）跑通 0.05 秒直出 <code>euler=2</code> 流形网格。<b>12-02 补：改用 30 例真实预备体 + 技师牙冠看多角度轮廓和剖面，残差流比 11-29 那版体素路差很多（轮廓 0.313 vs 0.176 mm），撤回；SDF 128 重训后 12-04 同样 30/30 例比线上差</b></td></tr>
       <tr><td>2026-12-10</td><td>自研里程碑</td><td>后牙预备体牙冠上线扩散生成：点集形状潜空间 + 条件流匹配 DiT</td><td class="w">形状编码器把牙冠压成潜变量（验证 0.071 mm），DiT 以预备体、邻牙、对颌为条件做流匹配；咬合面微调（条件丢弃 + 几何损失）+ 咬合就位。20 人 70 颗后牙对比原来的体素路：形状 RMSE 26 好 / 9 差、窝误差 0.92 → 0.66 mm、细节锐利度 1.01（体素 0.88，真牙冠 = 1）。还差：咬合面位置不如体素模型准（0.21 vs 0.10 mm）</td></tr>
       <tr><td>2026-12-13</td><td>自研里程碑</td><td>预备体模拟按真实预备体校准</td><td class="w">评分卡用的模拟预备体太宽太圆（前磨牙颈缘长短比 1.01，真实 1.50）；按技师代型 + CrownFusion 预备体校准后形状误差 1.32 → 0.58。在校准模拟上现网模型误差 0.277 → 0.451 mm，窄预备体上牙冠跟着缩小，正用校准模拟重训。公开论文多数只在单一牙位真实数据或模拟数据上报数，<b>预备体模拟本身对不对很少被检查</b></td></tr>
+      <tr><td>2026-12-14</td><td>自研（没上线）</td><td>校准模拟重训 + 训练增强：模拟上大幅变好，真实牙上略差</td><td class="w">扩散模型加“随机磨除量 + 偏转”增强、在校准模拟上重训：模拟上 0.451 → 0.353 mm，但真实 16 号 30 例剖面误差好 10 / 差 13。<b>模拟上的大提升不一定能带到真实病例</b>，公开论文里只报模拟数的结果要打折看</td></tr>
+      <tr><td>2026-12-15</td><td>自研里程碑</td><td>去掉增强重训的扩散模型上线；评分卡加固定口径</td><td class="w">同样数据只去掉增强：真实 16 号 好 17 / 差 8，细节幅度 1.33 → 1.15（技师牙冠 = 1），30 例全部生成成功；校准模拟 0.451 → 0.339 mm。
+        评分卡按离牙尖顶 0–2 / 2–4 / 4–5.5 mm 分段报，确认换模拟后误差变大是牙冠真变差（越靠颈部越差），不是比较范围变了。正在试：形状模型训练时随机缩小 / 下移颈缘线，让牙冠大小不跟着预备体缩</td></tr>
     </table></div>
   </section>
 
@@ -160,7 +163,7 @@ td.w{white-space:normal;min-width:260px}
     <div class="scroll"><table>
       <tr><th>方向</th><th>我们（2026-11-14）</th><th>别家公开的最好数字</th><th>能不能直接比</th></tr>
       <tr><td>分割</td><td>T-mIoU 87.4%（公平测试集 174 个）；真实缺牙检出 55%</td><td>TeethSplineSeg 92.6%（同一批扫描实测 91.8%）、3DTeethSAM 91.9%；真实缺牙检出它 47.6%、我们 54.9%</td><td class="w">测试集划分不同，要在同一批扫描上跑他们的权重才算数（有代码和权重，待做）</td></tr>
-      <tr><td>牙冠生成（12-13 补）</td><td>真实预备体 30 例（16 号，对技师牙冠）：轮廓 0.176 / 剖面 0.257 mm，可打印 30/30；CrownFusion 测试集 CD-L2 形状模型 0.445 mm</td><td>CrownFusion 0.412、VBCD 0.353、DMC 0.433（同一测试集 CD-L2，论文自报）</td><td class="w">CD-L2 能直接比（同一测试集）；轮廓 / 剖面是我们自己的口径。其他牙位没有公开真实预备体数据，只能用模拟预备体评，而 12-13 发现模拟本身会让分数偏乐观</td></tr>
+      <tr><td>牙冠生成（12-13 补）</td><td>真实预备体 30 例（16 号，对技师牙冠）：轮廓 0.176 / 剖面 0.257 mm，可打印 30/30；CrownFusion 测试集 CD-L2 形状模型 0.445 mm</td><td>CrownFusion 0.412、VBCD 0.353、DMC 0.433（同一测试集 CD-L2，论文自报）</td><td class="w">CD-L2 能直接比（同一测试集）；轮廓 / 剖面是我们自己的口径。其他牙位没有公开真实预备体数据，只能用模拟预备体评，而 12-13 发现模拟本身会让分数偏乐观。12-15 上线的扩散模型在同一 30 例上和前一版成对比：剖面好 17 / 差 8、轮廓 IoU 好 14 / 差 5</td></tr>
       <tr><td>牙冠生成（11-14）</td><td>和天然牙 Chamfer 0.27 mm；邻接有缝 3.5%；高度和天然牙一致</td><td>DMC Chamfer 0.062（归一化坐标）；CrownGen 临床不劣于技工</td><td class="w">不能：DMC 不是毫米、真值是技工设计；我们的真值是天然牙。CrownGen 有代码和示例数据，可以拿来在我们的评分卡上跑</td></tr>
       <tr><td>颈缘线</td><td>误差中位数 0.038–0.053 mm（单独代型）</td><td>Alsheghri 70/78 例在 200 μm 内；MADCrowner Hausdorff 0.33 mm</td><td class="w">量法不同（中位数 / 比例 / 最大误差）；我们还没在整颌口扫上测</td></tr>
       <tr><td>速度</td><td>一颗牙整单约 1.5 分钟（CPU，含分割）</td><td>3Shape 90 秒、先临 60 秒（厂商）</td><td class="w">同一量级</td></tr>
@@ -174,7 +177,7 @@ td.w{white-space:normal;min-width:260px}
       <li>每月一次：更新这页的时间线和“我们和他们比”；厂商新版本（3Shape、exocad、先临、Dentbird）看发布说明；</li>
       <li>有权重的方法尽量放到我们的评分卡上跑，避免只比各自报告的数字。</li>
     </ul>
-    <p class="src">12-13 新增条目来源：VGDM（ijcai.org/proceedings/2026/745）、CrownFusion（arxiv.org/abs/2611.31128，Springer 978-3-032-38186-6_44）、颈缘线系统综述（PubMed 43045594）、MICCAI 2026 论文分类索引（papers.miccai.org/miccai-2026/categories）。产业方面 12 月没查到 3Shape / exocad 的新版本发布（最近的仍是 exocad 3.3，2025-10；3Shape 2025-02 的 CAD 流程发布）。</p>
+    <p class="src">12-13 新增条目来源：VGDM（ijcai.org/proceedings/2026/745）、CrownFusion（arxiv.org/abs/2611.31128，Springer 978-3-032-38186-6_44）、颈缘线系统综述（PubMed 43045594）、MICCAI 2026 论文分类索引（papers.miccai.org/miccai-2026/categories）。产业方面 12 月没查到 3Shape / exocad 的新版本发布（最近的仍是 exocad 3.3，2025-10；3Shape 2025-02 的 CAD 流程发布）。12-15 复查：牙冠生成方向没有比 CrownFusion 正式发表更新的论文（最近的仍是 CrownGen v2、MADCrowner、ToothCraft、arXiv 2605.15241，均已收录）；3Shape / exocad 仍无 12 月新版本。</p>
     <p class="src">来源：各论文 arXiv 页面和代码仓库；厂商官网与 Dental Tribune 等报道。详细的核实过程和更正记录在仓库 docs/research-log.md、docs/industry-landscape.md。</p>
   </section>
 </div>
