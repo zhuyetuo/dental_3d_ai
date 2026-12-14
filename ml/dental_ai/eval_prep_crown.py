@@ -180,7 +180,7 @@ def _one(args) -> list[dict]:
     return rows
 
 
-KEYS = ("margin_mean", "margin_p95", "gap_median", "gap_p95", "into_prep_rate", "ref_chamfer_l1", "ref_rmse", "ref_cusp_err", "ref_fossa_err",
+KEYS = ("margin_mean", "margin_p95", "gap_median", "gap_p95", "into_prep_rate", "ref_chamfer_l1", "ref_rmse", "ref_rmse_fixed", "ref_rmse_0_2", "ref_rmse_2_4", "ref_rmse_4_5p5", "ref_cusp_err", "ref_fossa_err",
         "mesial_gap", "distal_gap", "occl_clearance", "height_vs_neighbors", "fossa_depth",
         "off_side_low", "off_side_mid", "off_side_high", "off_occl")
 

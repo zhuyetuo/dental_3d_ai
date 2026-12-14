@@ -298,6 +298,27 @@ def placement(points: np.ndarray, neighbor_points: list[np.ndarray], up: np.ndar
     return out
 
 
+
+# 固定口径：按“离真牙最高点多少毫米”分段算误差。颈缘线以上能比的高度随预备体模拟变（旧模拟约 5.8 mm、校准模拟约 7.7 mm），
+# 整体 RMSE 有一部分是尺子变了；分段后每段在不同模拟下比的是同一块真牙
+REF_BANDS = ((0.0, 2.0), (2.0, 4.0), (4.0, 5.5))
+
+
+def ref_bands(crown: trimesh.Trimesh, reference: trimesh.Trimesh, up: np.ndarray, n: int = 12000) -> dict:
+    axis = np.asarray(up, float) / np.linalg.norm(up)
+    pts = _sample(reference, n)
+    depth = float((pts @ axis).max()) - pts @ axis
+    d = closest_point(crown, pts)[1]
+    out = {}
+    for lo, hi in REF_BANDS:
+        m = (depth >= lo) & (depth < hi)
+        key = f"ref_rmse_{lo:g}_{hi:g}".replace(".", "p")
+        out[key] = float(np.sqrt(np.mean(d[m] ** 2))) if m.sum() > 50 else None
+    m = depth < REF_BANDS[-1][1]
+    out["ref_rmse_fixed"] = float(np.sqrt(np.mean(d[m] ** 2))) if m.sum() > 50 else None
+    return out
+
+
 def score_crown(
     crown: trimesh.Trimesh,
     up: np.ndarray,
@@ -343,6 +364,7 @@ def score_crown(
         # RMSE、Hausdorff 是文献里常用的两项（柴笑寒等 2026、DentalGEN），口径和它们不完全一样，只用来看量级
         d = closest_point(crown, _sample(reference, 8000))[1]
         row.update({"ref_rmse": float(np.sqrt(np.mean(d**2))), "ref_hausdorff": float(d.max())})
+        row.update(ref_bands(crown, reference, up))
         # 标志点：真牙的每个牙尖到最近的生成牙尖有多远；牙尖数差多少；中央窝差多远
         real = occlusal_landmarks(_sample(reference, 200000), up)
         row["ref_cusp_count_diff"] = len(marks["cusps"]) - len(real["cusps"])
