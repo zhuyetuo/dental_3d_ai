@@ -1076,7 +1076,7 @@ class LearnedGenerator:
             a6 = crop_antagonist(antagonist_points(av @ rot.T, an @ rot.T), origin, np.random.default_rng(0))
         extra = () if a6 is None else (torch.tensor((a6 * np.concatenate([sign, sign])).astype(np.float32))[None].to(self.device),
                                        torch.ones(1, device=self.device))
-        use_margin = getattr(model, "margin", False) and margin is not None and len(margin) >= 8
+        use_margin = getattr(model, "margin", False) and margin is not None and len(margin) >= 8 and not __import__("os").environ.get("SHAPE_NO_MARGIN")
         if getattr(model, "margin", False):  # 颈缘线：和训练时一样，转到标准坐标、减原点、统一左右，取 RIM_POINTS 个点
             if not extra:
                 extra = (None, None)
@@ -1086,7 +1086,7 @@ class LearnedGenerator:
                 mp = (resample_loop(np.asarray(margin, float), 4 * RIM_POINTS) @ rot.T - origin) * sign
                 mp = mp[np.random.default_rng(0).choice(len(mp), RIM_POINTS, replace=False)]
                 extra = extra + (torch.tensor(mp.astype(np.float32))[None].to(self.device), torch.ones(1, device=self.device))
-        if getattr(model, "prep", False) and prep is not None and len(prep.faces) >= 20:
+        if getattr(model, "prep", False) and prep is not None and len(prep.faces) >= 20 and not __import__("os").environ.get("SHAPE_NO_PREP"):
             # 预备体表面：和训练时一样，标准坐标、减原点、统一左右；位置参数前面要先占满对颌和颈缘两组
             extra = extra + (None,) * (4 - len(extra))
             p6 = prep_surface_points(prep, N_PREP, 0)

@@ -202,6 +202,53 @@ CLEAN_DIR = _os.environ.get("CROWN_FLOW_CLEAN", "")
 N_VOXC = int(_os.environ.get("CROWN_FLOW_VOXC", "0"))
 VDROP = float(_os.environ.get("CROWN_FLOW_VDROP", "0"))
 VOXC_NOISE = float(_os.environ.get("CROWN_FLOW_VOXC_NOISE", "0"))
+# 12-12 训练增强（只在训练集上，验证不加）。牙冠生成会跟着预备体的宽窄走（预备体邻面多磨、宽度到 72% 时，
+# 评分卡牙冠和真牙偏差 0.29 → 0.54 mm），真实预备体邻面每侧磨 1–1.6 mm，比模拟窄得多；另外咬合方向估偏 17° 时验证集 0.23 → 0.29。
+AUG_REDUCE = float(_os.environ.get("CROWN_FLOW_AUG_REDUCE", "0"))  # 轴面最多再往里收多少 mm（近远中 / 颊舌各自随机）
+AUG_OCCL = float(_os.environ.get("CROWN_FLOW_AUG_OCCL", "0"))  # 咬合面最多再降多少 mm
+AUG_P = float(_os.environ.get("CROWN_FLOW_AUG_P", "0.7"))  # 多大比例的样本做磨除量增强
+AUG_YAW = float(_os.environ.get("CROWN_FLOW_AUG_YAW", "0"))  # 绕咬合轴（Y）随机转 ±多少度
+
+
+def _smooth(x):
+    x = np.clip(x, 0.0, 1.0)
+    return x * x * (3 - 2 * x)
+
+
+def augment_geometry(rng, prep, ctx, cp, cn, ip):
+    """训练增强。坐标已减去裁剪中心，Y 朝咬合面。
+    1) 磨除量：预备体（和贴着它的组织面 ip）按随机量再往里收（水平方向，近远中 X / 颊舌 Z 各自随机），咬合面再降；
+       颈缘处（预备体底部 1 mm 内）渐变到不动。外表面目标不变 → 模型学到牙冠外形不跟着预备体宽窄走。
+    2) 偏转：全部（预备体、邻牙、对颌、牙冠、组织面）一起绕 Y 转 ±AUG_YAW 度。"""
+    if (AUG_REDUCE or AUG_OCCL) and len(prep) > 10 and rng.random() < AUG_P:
+        a = (prep[:, [0, 2]].min(0) + prep[:, [0, 2]].max(0)) / 2  # 包围盒中心（中位数会被咬合面上密的点带偏，收完整体偏移）
+        y0, y1 = np.percentile(prep[:, 1], 2), np.percentile(prep[:, 1], 99.5)
+        dx, dz = rng.uniform(0, AUG_REDUCE, 2) if AUG_REDUCE else (0.0, 0.0)
+        do = rng.uniform(0, AUG_OCCL) if AUG_OCCL else 0.0
+
+        def deform(q):
+            q = q.copy()
+            h = q[:, 1] - y0
+            w = _smooth(h / 1.0)
+            r = q[:, [0, 2]] - a
+            rn = np.linalg.norm(r, axis=1) + 1e-6
+            amt = (dx * r[:, 0] ** 2 + dz * r[:, 1] ** 2) / rn ** 2 * w
+            amt = amt * _smooth(rn / 3.0)  # 离轴心 3 mm 内渐变到 0：映射单调（收量 ≤2 mm 时不翻折），中间不出环
+            q[:, [0, 2]] = a + r * ((rn - amt) / rn)[:, None]
+            q[:, 1] = q[:, 1] - do * _smooth(h / max(y1 - y0, 1.0))
+            return q
+
+        prep = deform(prep)
+        if ip is not None and len(ip):
+            ip = np.c_[deform(ip[:, :3]), ip[:, 3:]]
+    if AUG_YAW:
+        th = np.deg2rad(rng.uniform(-AUG_YAW, AUG_YAW))
+        c_, s_ = np.cos(th), np.sin(th)
+        R = np.array([[c_, 0, s_], [0, 1, 0], [-s_, 0, c_]], np.float32)
+        prep, ctx, cp, cn = prep @ R.T, ctx @ R.T, cp @ R.T, cn @ R.T
+        if ip is not None and len(ip):
+            ip = np.c_[ip[:, :3] @ R.T, ip[:, 3:] @ R.T]
+    return prep, ctx, cp, cn, ip
 
 
 def vox_pred_path(f) -> Path:
@@ -270,15 +317,22 @@ class FlowDS:
         c = crop_center(prep)
         if self.train:
             c = c + rng.normal(0, 0.4, 3)
-        cr = crown[:, :3] - c
+        prep_c, ctx_c = (prep - c).astype(np.float32), (ctx - c).astype(np.float32)
+        cr, cn = crown[:, :3] - c, crown[:, 3:6]
+        ip = None
+        if REP == "shell":
+            ip = np.load(shell_dir(self.files[i]))["ip"]
+            ip = np.c_[ip[:, :3] - c, ip[:, 3:]].astype(np.float32)
+        if self.train and (AUG_REDUCE or AUG_OCCL or AUG_YAW):
+            prep_c, ctx_c, cr, cn, ip = augment_geometry(rng, prep_c, ctx_c, cr, cn, ip)
         keep = (np.abs(cr) < HALF - 0.2).all(1)
-        cr, cn = cr[keep], crown[keep, 3:6]
+        cr, cn = cr[keep], cn[keep]
         e = rng.choice(len(cr), N_ENC, replace=len(cr) < N_ENC)
         s = rng.choice(len(cr), N_SDF, replace=len(cr) < N_SDF)
         inbox = lambda a: a[(np.abs(a) < HALF).all(1)]  # noqa: E731
-        pp, pm = _pick(rng, _quant(inbox(prep - c)), N_PREP)
-        nb, nm = _pick(rng, _quant(inbox(ctx[ct == 0] - c)), N_NB)
-        an, am = _pick(rng, _quant(inbox(ctx[ct == 1] - c)), N_ANT)
+        pp, pm = _pick(rng, _quant(inbox(prep_c)), N_PREP)
+        nb, nm = _pick(rng, _quant(inbox(ctx_c[ct == 0])), N_NB)
+        an, am = _pick(rng, _quant(inbox(ctx_c[ct == 1])), N_ANT)
         cps, cts, cms = [pp, nb, an], [np.zeros(N_PREP), np.ones(N_NB), np.full(N_ANT, 2)], [pm, nm, am]
         if N_VOXC:
             vf = vox_pred_path(self.files[i])
@@ -288,11 +342,9 @@ class FlowDS:
             vx, vm = _pick(rng, inbox(vp), N_VOXC)
             cps.append(vx); cts.append(np.full(N_VOXC, 3)); cms.append(vm)
         t = lambda a, dt=np.float32: torch.from_numpy(np.ascontiguousarray(a, dtype=dt))  # noqa: E731
-        ps = inbox(prep - c)
+        ps = inbox(prep_c)
         ps = ps[rng.choice(len(ps), N_PREP_S, replace=len(ps) < N_PREP_S)] if len(ps) else np.zeros((N_PREP_S, 3))
         if REP == "shell":
-            ip = np.load(shell_dir(self.files[i]))["ip"]
-            ip = np.c_[ip[:, :3] - c, ip[:, 3:]]
             ip = ip[(np.abs(ip[:, :3]) < HALF - 0.2).all(1)]
             if len(ip) == 0:
                 ip = np.c_[cr[:1], cn[:1]]
@@ -1017,7 +1069,8 @@ def train_dit(a):
     print(json.dumps({"stage": "dit", "train": len(files), "params_M": round(sum(p.numel() for p in dit.parameters()) / 1e6, 2),
                       "iters_per_epoch": len(dl), "resume_epoch": ep0, "baseline_voxel_cd": base,
                       "init": getattr(a, "init", ""), "cdrop": CDROP, "adrop": ADROP, "geo": GEO_W, "guide": GUIDE,
-                      "aguide": AGUIDE, "voxc": N_VOXC, "vdrop": VDROP, "voxc_noise": VOXC_NOISE, "lr": a.lr}), flush=True)
+                      "aguide": AGUIDE, "voxc": N_VOXC, "vdrop": VDROP, "voxc_noise": VOXC_NOISE, "lr": a.lr,
+                      "aug_reduce": AUG_REDUCE, "aug_occl": AUG_OCCL, "aug_p": AUG_P, "aug_yaw": AUG_YAW}), flush=True)
     t0 = time.time()
     for ep in range(ep0 + 1, a.epochs + 1):
         agg = 0.0
