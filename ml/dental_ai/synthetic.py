@@ -228,9 +228,46 @@ REAL_PREP_KW_V2 = dict(occlusal=1.5, axial=1.0, taper_deg=16.0, round_sigma=0.0,
 REAL_PREP_KW_V2_ANTERIOR = dict(REAL_PREP_KW_V2, anterior=True, incisal=1.0, incisal_min_thick=0.8, taper_deg=8.0, scallop=0.6)
 
 
+# 12-13 按真实预备体重新校准的后牙参数（前磨牙 16 个技师代型、磨牙 27 个代型 + 599 个 CrownFusion 预备体，比颈缘宽长短轴、
+# 长短比、颈缘上 2 mm 处收拢、高度）：和真实的总误差 1.32 → 0.58。改动：邻面补片用两侧直线连（原来按半径插值补成外鼓圆弧，
+# 颈缘被补圆，长短比 1.01 vs 真实 1.50）、补片也按聚合角收、排龈保留 30% 龈缘起伏。前磨牙颈缘 6.5×4.8（真实 7.7×5.1）、
+# 磨牙 9.2×8.3（11.6×9.4）；颈缘上 2 mm 短轴方向收得不够（0.92 vs 0.75）。前牙没校准，沿用 REAL_PREP_KW_V2_ANTERIOR。
+REAL_PREP_KW_V2_CAL = dict(REAL_PREP_KW_V2, fill_chord=True, fill_taper=16.0, retract_keep_scallop=0.3)
+
+
+def simulate_preparation_v2_cal(mesh, labels, jaw, fdi: int, **over):
+    """排龈 + v2 预备（后牙用 REAL_PREP_KW_V2_CAL）。返回 (预备后整颌, 真值颈缘点, 预备后标签, 排龈后整颌, 排龈后标签)。
+    over 里的 retract / retract_keep_scallop / retract_papilla / retract_root_taper 给排龈，其余给 simulate_preparation_v2。"""
+    kw = {**(REAL_PREP_KW_V2_ANTERIOR if fdi % 10 <= 3 else REAL_PREP_KW_V2_CAL), **over}
+    m_r, lab_r = retract_gingiva(mesh, labels, jaw, fdi, depth=kw.pop("retract", 0.0), keep_scallop=kw.pop("retract_keep_scallop", 1.0),
+                                 papilla=kw.pop("retract_papilla", 1.5), root_taper_deg=kw.pop("retract_root_taper", 8.0))
+    prep, truth, lab_p = simulate_preparation_v2(m_r, lab_r, jaw, fdi, return_labels=True, **kw)
+    return prep, truth, lab_p, m_r, lab_r
+
+
 def prep_kw_v2(fdi: int) -> dict:
     """按牙位取 v2 模拟参数：前牙（牙号 1–3）用 REAL_PREP_KW_V2_ANTERIOR，后牙用 REAL_PREP_KW_V2。"""
     return dict(REAL_PREP_KW_V2_ANTERIOR if fdi % 10 <= 3 else REAL_PREP_KW_V2)
+
+
+def _gum_islands_on_tooth(mesh: trimesh.Trimesh, labels: np.ndarray, fdi: int, frac: float = 0.05) -> np.ndarray:
+    """贴着 fdi 号牙、比最大那块牙龈小很多（< frac）的牙龈连通块顶点：分割在牙面上标错的小块。"""
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
+
+    labels = np.asarray(labels)
+    gum = labels == 0
+    e = mesh.edges_unique
+    m = gum[e[:, 0]] & gum[e[:, 1]]
+    g = coo_matrix((np.ones(int(m.sum())), (e[m, 0], e[m, 1])), shape=(len(labels), len(labels)))
+    _, comp = connected_components(g, directed=False)
+    ids, cnt = np.unique(comp[gum], return_counts=True)
+    small = set(ids[cnt < frac * cnt.max()].tolist())
+    touch_e = e[(labels[e[:, 0]] == fdi) & gum[e[:, 1]]][:, 1].tolist() + e[(labels[e[:, 1]] == fdi) & gum[e[:, 0]]][:, 0].tolist()
+    keep = {int(comp[i]) for i in touch_e} & small
+    if not keep:
+        return np.zeros(0, dtype=int)
+    return np.flatnonzero(gum & np.isin(comp, list(keep)))
 
 
 def simulate_preparation(
@@ -246,6 +283,8 @@ def simulate_preparation(
     proximal_band: float = 1.0,
     proximal_from: str = "all",
     occlusal_floor: float = 0.5,
+    proximal_max_rise: float | None = None,  # 12-11：邻面高处也磨满（默认关；0.5 会把预备体磨到约 72% 宽，评分卡做窄预备体对比用）
+    clean_gum: bool = False,
 ) -> tuple[trimesh.Trimesh, np.ndarray]:
     """在真实口扫上把一颗牙“磨”成肩台预备体，返回 (网格, 真值颈缘线上的点)。
 
@@ -258,6 +297,12 @@ def simulate_preparation(
     proximal_from："all" = 离邻牙和牙龈都渐变（原来的做法，接触点处不磨，邻面几乎没磨）；"gum" = 只在牙龈处渐变，
     邻面照样磨（和真实预备体一样离开邻牙），并切开预备体和邻牙之间的三角形。
     occlusal_floor：咬合面压低后最少保留原来颈缘线以上高度的比例。
+    proximal_max_rise：不磨的邻面过渡只留在颈缘线以上这么高（mm）以内，再往上照样磨。不设时（原来的做法）
+    邻面贴着龈乳头的牙面一直到接触点都不磨，留下一条竖着的薄鳍（12-11：F5032 16 牙冠包住它鼓出毛刺、F5433 15 顶到对颌）。
+    clean_gum：（12-11）分割把本牙牙面上的小块标成牙龈（F5032 16 牙高 70% 处 69 个点），或龈乳头标签一直爬到牙面上，
+    这些点不跟着磨、留在原高度，和磨低的本牙点连成竖起来的长条三角形（毛刺），牙冠包住它就鼓出毛刺 / 顶到对颌。
+    打开后：贴着本牙的小块牙龈岛（不到最大那块牙龈 5%）当本牙一起磨；一头磨过、一头是没动的牙龈、竖直跨度 > 1 mm 的
+    三角形切掉。
     11-25 按 FDI 16 Crown Dataset 1500 个真实预备体校准过的参数见 REAL_PREP_KW。"""
     from .geometry import estimate_arch_frame
     from .margin.cervical import cervical_line
@@ -266,6 +311,8 @@ def simulate_preparation(
     up = estimate_arch_frame(mesh, labels, jaw).occlusal
     t = np.nonzero(labels == fdi)[0]
     v = mesh.vertices
+    if clean_gum:
+        t = np.union1d(t, _gum_islands_on_tooth(mesh, labels, fdi))
     axis = v[t].mean(axis=0)
     u = np.cross(up, [1.0, 0.0, 0.0])
     u = u / np.linalg.norm(u)
@@ -325,6 +372,8 @@ def simulate_preparation(
     dist = cKDTree(v[others]).query(v[idx])[0]
     weight = np.clip(dist / max(proximal_band, 1e-3), 0.0, 1.0)
     weight = weight * weight * (3 - 2 * weight)
+    if proximal_max_rise is not None:  # 高出颈缘 proximal_max_rise 以上的牙面照样磨（不留薄鳍）
+        weight = np.maximum(weight, _smoothstep(rise / max(proximal_max_rise, 1e-3)))
     scale = 1.0 - weight * (1.0 - scale)
     new = axis + horiz * scale[:, None] + np.outer(hm[above] + lowered, up)
     v[idx] = v[idx] + weight[:, None] * (new - v[idx])
@@ -335,6 +384,14 @@ def simulate_preparation(
         mv[idx] = True
         bridge = (fl == fdi).any(1) & ((fl != fdi) & (fl != 0)).any(1) & mv[mesh.faces].any(1)
         mesh.update_faces(~bridge)
+
+    if clean_gum:  # 切掉一头磨过、一头是没动的牙龈的竖直长条三角形（毛刺）
+        mv = np.zeros(len(v), dtype=bool)
+        mv[idx] = True
+        f = np.asarray(mesh.faces)
+        hz = v[f] @ up
+        mixed = mv[f].any(1) & ~mv[f].all(1) & ((labels[f] == 0) & ~mv[f]).any(1)
+        mesh.update_faces(~(mixed & (hz.max(1) - hz.min(1) > 1.0)))
 
     # 真值颈缘线：颊舌侧是肩台外缘（与磨过的顶点相邻、没有动的本牙顶点），
     # 邻面是磨过的区域贴着非本牙顶点的那一圈（刃状边缘）
@@ -489,7 +546,39 @@ def retract_gingiva(
     return mesh, labels
 
 
-def _fill_proximal(mesh, labels, fdi, axis, up, u, w, margin_height, truth_pts, bins: int = 72, dh: float = 0.25):
+def _chord_fill(interp, xs, rx, centers, inset: float = 0.0):
+    """每个空方位：射线和缺口两侧最近的已有方位点 (半径, 角度) 连成的线段求交；缺口超过 150° 时退回按角度插值。"""
+    out = interp.copy()
+    nb = len(centers)
+    order = np.argsort(xs)
+    xs, rx = xs[order], rx[order]
+    for k in range(len(xs)):
+        b0, b1 = xs[k], xs[(k + 1) % len(xs)]
+        gap = (b1 - b0) % nb
+        if gap <= 1:
+            continue
+        if gap * 360.0 / nb > 120:  # 这一行几乎没拍到牙面（多在颈缘最底几行）：不补，按角度插值会补出一整圈牙外的假颈缘
+            for g in range(1, gap):
+                out[(b0 + g) % nb] = np.nan
+            continue
+        r0, r1 = rx[k], rx[(k + 1) % len(xs)]
+        a0, a1 = centers[b0], centers[b1]
+        p0 = r0 * np.array([np.cos(a0), np.sin(a0)])
+        p1 = r1 * np.array([np.cos(a1), np.sin(a1)])
+        e = p1 - p0
+        for g in range(1, gap):
+            bb = (b0 + g) % nb
+            dvec = np.array([np.cos(centers[bb]), np.sin(centers[bb])])
+            den = dvec[0] * (-e[1]) - dvec[1] * (-e[0])
+            if abs(den) < 1e-9:
+                continue
+            sv = (p0[0] * (-e[1]) - p0[1] * (-e[0])) / den
+            if sv > 0:  # inset：邻面轴壁比两侧连线再往里收（缺口中间最深，两头为 0）——真实邻面颈缘比线角连线窄
+                out[bb] = max(sv - inset * np.sin(np.pi * g / gap), 0.3 * sv)
+    return out
+
+
+def _fill_proximal(mesh, labels, fdi, axis, up, u, w, margin_height, truth_pts, bins: int = 72, dh: float = 0.25, chord: bool = False, inset: float = 0.0, taper_deg: float = 0.0):
     """补邻面轴壁（12-04）：口扫在接触点以下拍不到邻面，预备体邻面从接触点往下是个缺口（真值颈缘点顺着缺口边往上爬，
     邻面颈缘起伏量出来 2.5 mm，真实 1.3–1.5）。把本牙表面按柱坐标 (方位角, 高度) 分格，每格取最大半径（外表面）；
     每个方位从颈缘线到这一列最高的已有格之间的空格，按同一高度上左右最近的已有方位插值半径（邻面轴壁基本是平的），
@@ -515,17 +604,29 @@ def _fill_proximal(mesh, labels, fdi, axis, up, u, w, margin_height, truth_pts, 
     hrel = np.arange(nh) * dh
     filled = np.zeros_like(R, dtype=bool)
     Rf = R.copy()
+    if chord:
+        Rw = np.full_like(R, np.nan)
+        for j in range(nh):
+            win = R[:, max(j - 2, 0): j + 3]
+            ok_w = np.isfinite(win).any(1)
+            Rw[ok_w, j] = np.nanmax(win[ok_w], axis=1)
     for j in range(nh):
-        occ = np.isfinite(R[:, j])
+        Rj = Rw[:, j] if chord else R[:, j]
+        occ = np.isfinite(Rj)
         if occ.sum() < 2:
             continue
         xs = np.nonzero(occ)[0]
-        interp = np.interp(np.arange(bins), xs, R[xs, j], period=bins)
+        interp = np.interp(np.arange(bins), xs, Rj[xs], period=bins)
+        if chord:  # 12-13：缺口两侧的牙面点连直线（平的邻面轴壁）；按方位角插半径会鼓成圆弧，近远中宽出 1.5–2 mm、颈缘线变圆
+            interp = _chord_fill(interp, xs, Rj[xs], centers, inset)
         for b in range(bins):
             col = np.isfinite(R[b])
             if occ[b] or not col.any() or j > np.nonzero(col)[0].max():
                 continue
-            Rf[b, j] = interp[b]
+            if not np.isfinite(interp[b]):
+                continue
+            # 补的邻面轴壁也按聚合角往上收（补片在去倒凹那步之后加，原来是竖直的，近远中方向几乎不收拢）
+            Rf[b, j] = max(interp[b] - hrel[j] * np.tan(np.radians(taper_deg)), 0.5 * interp[b])
             filled[b, j] = True
     if not filled.any():
         return mesh, labels, truth_pts
@@ -592,7 +693,11 @@ def simulate_preparation_v2(
     retract: float = 0.0,
     retract_keep_scallop: float = 1.0,
     retract_papilla: float = 1.5,
+    retract_root_taper: float = 8.0,
     fill_proximal: bool = False,
+    fill_chord: bool = False,
+    fill_inset: float = 0.0,
+    fill_taper: float = 0.0,
     return_labels: bool = False,
     anterior: bool | None = None,
     incisal: float = 1.8,
@@ -620,7 +725,7 @@ def simulate_preparation_v2(
 
     if retract > 0:
         mesh, labels = retract_gingiva(mesh, labels, jaw, fdi, depth=retract, keep_scallop=retract_keep_scallop,
-                                       papilla=retract_papilla)
+                                       papilla=retract_papilla, root_taper_deg=retract_root_taper)
     labels = np.asarray(labels)
     mesh = mesh.copy()
     up = estimate_arch_frame(mesh, labels, jaw).occlusal
@@ -762,6 +867,9 @@ def simulate_preparation_v2(
     cross = e[moved[e[:, 0]] != moved[e[:, 1]]]
     ends = np.unique(cross.ravel())
     outer = ends[~moved[ends] & (labels[ends] == fdi)]
+    if fill_chord and len(outer):  # 12-13：被拉长的三角形（毛刺）一头连着的没动点离磨过的面 1–2 mm，混进颈缘线成了牙外的零星点
+        mv_idx = np.nonzero(moved)[0]
+        outer = outer[cKDTree(mesh.vertices[mv_idx]).query(mesh.vertices[outer])[0] < 0.8]
     rim = e[(labels[e[:, 0]] == fdi) != (labels[e[:, 1]] == fdi)].ravel()
     rim = np.unique(rim[moved[rim]])
     truth = np.concatenate([outer, rim])
@@ -789,7 +897,7 @@ def simulate_preparation_v2(
             return mesh, truth_pts, labels
         return mesh, truth_pts
     if fill_proximal:
-        mesh, labels, truth_pts = _fill_proximal(mesh, labels, fdi, axis, up, u, w, margin_height, truth_pts)
+        mesh, labels, truth_pts = _fill_proximal(mesh, labels, fdi, axis, up, u, w, margin_height, truth_pts, chord=fill_chord, inset=fill_inset, taper_deg=fill_taper)
     if return_labels:
         return mesh, truth_pts, labels
     return mesh, truth_pts

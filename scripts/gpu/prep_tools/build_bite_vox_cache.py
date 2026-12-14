@@ -17,7 +17,7 @@ import trimesh
 from dental_ai.generation.learned import canonical_rotation
 from dental_ai.generation.sdf_crown import N_PREP, R_DATA, crop_center
 from dental_ai.geometry import estimate_arch_frame, tooth_mesh
-from dental_ai.synthetic import REAL_PREP_KW, prep_kw_v2, retract_gingiva, simulate_preparation, simulate_preparation_v2
+from dental_ai.synthetic import REAL_PREP_KW, prep_kw_v2, retract_gingiva, simulate_preparation, simulate_preparation_v2, simulate_preparation_v2_cal
 
 N_CTX = 30000
 POSTERIOR_UPPER = [14, 15, 16, 17, 24, 25, 26, 27]
@@ -39,6 +39,9 @@ def _simulate(mesh, labels, jaw, fdi, sim):
     if sim == "old":
         prep_arch, _ = simulate_preparation(mesh, labels, jaw, fdi, **REAL_PREP_KW)
         return tooth_mesh(mesh, labels, fdi), prep_arch, labels
+    if sim == "v2cal":  # 12-13 按真实预备体校准的模拟
+        prep_arch, _, l_p, m_r, l_r = simulate_preparation_v2_cal(mesh, labels, jaw, fdi)
+        return tooth_mesh(m_r, l_r, fdi), prep_arch, l_p
     kw = prep_kw_v2(fdi)  # 前牙 / 后牙各一组
     depth = kw.pop("retract", 0.0)
     m_r, l_r = retract_gingiva(mesh, labels, jaw, fdi, depth=depth)
@@ -152,7 +155,7 @@ def main():
     p.add_argument("--max-patients", type=int, default=450)
     p.add_argument("--per-jaw", type=int, default=3)
     p.add_argument("--workers", type=int, default=min(12, os.cpu_count() or 4))
-    p.add_argument("--sim", choices=["old", "v2"], default="old")
+    p.add_argument("--sim", choices=["old", "v2", "v2cal"], default="old")
     p.add_argument("--teeth", choices=list(TEETH), default="posterior", help="前牙只能配 --sim v2")
     args = p.parse_args()
 

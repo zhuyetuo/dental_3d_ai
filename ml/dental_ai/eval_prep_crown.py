@@ -64,6 +64,11 @@ def _one(args) -> list[dict]:
         from .synthetic import REAL_PREP_KW
 
         sim_kw = dict(REAL_PREP_KW)
+    use_v2 = len(rest) > 1 and rest[1] in ("v2", "v2cal")
+    use_cal = len(rest) > 1 and rest[1] == "v2cal"  # 12-13：第二版模拟（排龈 + 平邻面），和扩散模型训练数据同一套，按真实预备体校准
+    sim_over = json.loads(__import__("os").environ["CARD_SIM_KW"]) if __import__("os").environ.get("CARD_SIM_KW") else {}
+    if __import__("os").environ.get("CARD_SIM_KW"):  # 临时改模拟参数（JSON），如 {"proximal_max_rise": 0.5, "clean_gum": true} = 邻面多磨的窄预备体
+        sim_kw.update(json.loads(__import__("os").environ["CARD_SIM_KW"]))
     rows: list[dict] = []
     try:
         meshes = {jaw: _load(zip_path, pid, jaw) for jaw in ("upper", "lower")}
@@ -90,18 +95,37 @@ def _one(args) -> list[dict]:
                 ant = _crop(meshes[other], np.asarray(real.vertices), 12.0)
                 from .cache import cached_preparation
 
-                prep, truth, _ = cached_preparation(mesh, lab, jaw, fdi, **sim_kw)  # 按输入内容缓存，评分卡反复跑时直接读
+                if use_cal:
+                    from .synthetic import simulate_preparation_v2_cal
+
+                    prep, truth, lab_p, m_r, _ = simulate_preparation_v2_cal(mesh, lab, jaw, fdi, **sim_over)
+                    base_v = np.asarray(m_r.vertices)
+                elif use_v2:
+                    from .synthetic import prep_kw_v2, retract_gingiva, simulate_preparation_v2
+
+                    kw2 = {**prep_kw_v2(fdi), **sim_over}
+                    m_r, lab_r = retract_gingiva(mesh, lab, jaw, fdi, depth=kw2.pop("retract", 0.0),
+                                                 keep_scallop=kw2.pop("retract_keep_scallop", 1.0), papilla=kw2.pop("retract_papilla", 1.5),
+                                                 root_taper_deg=kw2.pop("retract_root_taper", 8.0))
+                    prep, truth, lab_p = simulate_preparation_v2(m_r, lab_r, jaw, fdi, return_labels=True, **kw2)
+                    base_v = np.asarray(m_r.vertices)
+                else:
+                    prep, truth, _ = cached_preparation(mesh, lab, jaw, fdi, **sim_kw)  # 按输入内容缓存，评分卡反复跑时直接读
+                    lab_p, base_v = lab, np.asarray(mesh.vertices)
+                n0 = len(base_v)
                 # 真值颈缘线是一堆没排序的顶点（肩台外缘 + 邻面刃状边缘），生成牙冠要的是首尾相连的一圈：按绕牙轴的角度排好
                 c = truth.mean(axis=0)
                 ax = np.cross(up, [1.0, 0.0, 0.0])
                 ax /= np.linalg.norm(ax)
                 ay = np.cross(up, ax)
                 truth = truth[np.argsort(np.arctan2((truth - c) @ ay, (truth - c) @ ax))]
-                moved = np.linalg.norm(np.asarray(prep.vertices) - np.asarray(mesh.vertices), axis=1) > 1e-6
+                pv_all = np.asarray(prep.vertices)
+                # 磨过的面 + 补的邻面轴壁（v2 补邻面追加的顶点都在颈缘线以上）
+                moved = np.r_[np.linalg.norm(pv_all[:n0] - base_v, axis=1) > 1e-6, np.ones(len(pv_all) - n0, bool)]
                 prep_pts = np.asarray(prep.vertices)[moved]  # 磨过的面（颈缘线以上的预备体）
                 from .synthetic import prep_spike_faces
 
-                prep_spikes = prep_spike_faces(mesh.vertices, prep, lab, fdi, up)  # 模拟预备体自带的毛刺（测试数据缺陷，不是牙冠的问题）
+                prep_spikes = prep_spike_faces(np.r_[base_v, pv_all[n0:]], prep, lab_p, fdi, up)  # 模拟预备体自带的毛刺（测试数据缺陷，不是牙冠的问题）
                 # 原来的牙只取颈缘线以上：外形只比这部分
                 rv = np.asarray(real.vertices)
                 hm = float(np.median(truth @ up))
@@ -115,7 +139,7 @@ def _one(args) -> list[dict]:
                         from .preferences import DesignPreferences
 
                         prefs = DesignPreferences.from_dict(json.loads(os.environ["CARD_PREFS"])) if os.environ.get("CARD_PREFS") else None
-                        report = run(prep, jaw, _Fixed(lab), tmp, generator=gen, antagonist=ant, prepared_teeth=[fdi], generate_teeth=[],
+                        report = run(prep, jaw, _Fixed(lab_p), tmp, generator=gen, antagonist=ant, prepared_teeth=[fdi], generate_teeth=[],
                                      margin_overrides=overrides, preferences=prefs)
                         done = {g["fdi"]: g for g in report["generated"] if g.get("method") == "prep_crown"}
                         if fdi not in done:
@@ -145,7 +169,7 @@ def _one(args) -> list[dict]:
                     if os.environ.get("CARD_DUMP"):  # 存下网格（出对比图用）：牙冠、原来的牙（颈缘线以上）、对颌、邻牙、咬合方向
                         dd = Path(os.environ["CARD_DUMP"]) / f"{pid}_{fdi}_{mode}"
                         dd.mkdir(parents=True, exist_ok=True)
-                        prep_tooth = tooth_mesh(prep, lab, fdi)  # 磨过的那颗牙（网页对比页垫在牙冠下面）
+                        prep_tooth = tooth_mesh(prep, lab_p, fdi)  # 磨过的那颗牙（网页对比页垫在牙冠下面）
                         for nm, m in (("crown", crown), ("real", real_top), ("ant", ant), ("mesial", mesial), ("distal", distal),
                                        ("prep", prep_tooth)):
                             m.export(dd / f"{nm}.ply")
@@ -189,7 +213,7 @@ def main() -> None:
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--labels-from", type=Path, help="已有的分割标签缓存目录（复用缺失牙评分卡的）")
     p.add_argument("--only-pids", help="逗号分隔的病人号：只跑这些（快速对比用）")
-    p.add_argument("--prep-sim", default="v1", choices=["v1", "real"],
+    p.add_argument("--prep-sim", default="v1", choices=["v1", "real", "v2", "v2cal"],
                    help="模拟预备体：v1 = 原来的参数；real = 按 1500 个真实预备体校准的（邻面也磨、咬合面多磨）")
     p.add_argument("--proximal-band", type=float, help="模拟预备体邻面渐变带宽度 mm（默认 1.0：邻面没有棱；0.2：邻面也有台阶）")
     args = p.parse_args()
