@@ -9,6 +9,7 @@
 
 环境变量：PREP_FLOW_MODEL（服务用的精简权重，scripts/gpu/prep_tools/flow_export.py 导出）、FLOW_SEAT（mm，off 关调咬合）、
 FLOW_STEPS（采样步数，默认 32）、FLOW_GUIDE（默认 1 = 不引导，12-08 扫过：引导不增加细节）。
+FLOW_NSAMP（每颗牙采样几次，默认 1；>1 时挑和其他样本平均距离最小的那颗 = 中位样本，压掉单次采样的随机偏差）。
 """
 from __future__ import annotations
 
@@ -35,6 +36,7 @@ class FlowRefinedGenerator(VoxelRefinedGenerator):
         self.seat = None if s.lower() in ("off", "none", "") else float(s)
         self.steps = int(os.environ.get("FLOW_STEPS", "32"))
         self.guide = float(os.environ.get("FLOW_GUIDE", "1"))
+        self.nsamp = max(1, int(os.environ.get("FLOW_NSAMP", "1")))
 
     def _load(self):
         if self._model is None:
@@ -73,11 +75,30 @@ class FlowRefinedGenerator(VoxelRefinedGenerator):
         cm = T(np.concatenate([pm, nm, am]), torch.bool)[None]
         fdi = torch.tensor([cf.fdi_to_class(target.fdi)], device=dev)
         g = torch.Generator(device=dev).manual_seed(0)
+        k = self.nsamp
         with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
-            z = dit.sample(cp, ct, cm, fdi, self.steps, g, guide=self.guide).float() * sd + mu
+            z = dit.sample(cp.expand(k, -1, -1), ct.expand(k, -1), cm.expand(k, -1), fdi.expand(k), self.steps, g,
+                           guide=self.guide).float() * sd + mu
             lat = vae.lat(z)
-        v, n, _ = cf.surface_points(vae, lat, prep=T(ps))
-        v, n = v.float(), n.float()
+        cands = []
+        for i in range(k):
+            vi, ni, _ = cf.surface_points(vae, lat[i:i + 1], prep=T(ps))
+            if len(vi) >= 2000:
+                cands.append((vi.float(), ni.float()))
+        if not cands:
+            raise ValueError("扩散生成的表面点太少")
+        pick = 0
+        if len(cands) > 1:  # 中位样本：到其他样本的对称倒角距离之和最小
+            sub = [c_[0][torch.randperm(len(c_[0]), generator=torch.Generator().manual_seed(1))[:4000].to(dev)] for c_ in cands]
+            D = torch.zeros(len(sub), len(sub), device=dev)
+            for i in range(len(sub)):
+                for j in range(i + 1, len(sub)):
+                    d = torch.cdist(sub[i], sub[j])
+                    D[i, j] = D[j, i] = 0.5 * (d.min(1).values.mean() + d.min(0).values.mean())
+            pick = int(D.sum(1).argmin())
+            tooth.info["flow_nsamp"] = len(cands)
+            tooth.info["flow_spread_mm"] = round(float(D.sum() / (len(sub) * (len(sub) - 1))), 3)
+        v, n = cands[pick]
         if len(v) < 2000:
             raise ValueError(f"扩散生成的表面点太少（{len(v)}）")
         # 生成坏了（偶尔出一大团，评分卡 F2048 14 号）：点的三个主方向尺度和形状模型的牙冠比，正常 0.97–1.28，超出就退回体素路

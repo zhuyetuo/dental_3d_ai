@@ -8,7 +8,7 @@ import numpy as np
 import trimesh
 
 sys.path.insert(0, str(Path.home() / "zyt/dental_3d_ai/ml"))
-from dental_ai.crown_quality import closest_point, ref_bands  # noqa: E402
+from dental_ai.crown_quality import closest_point, ref_bands, reference_suspect  # noqa: E402
 
 ROOT = Path.home() / "zyt/dental_3d_ai/runs/web_dump"
 CACHE = Path.home() / "zyt/dental_3d_ai/runs/band_cache"
@@ -42,9 +42,22 @@ def main():
     with ProcessPoolExecutor(12) as ex:
         for run, case, r in ex.map(one, jobs):
             res.setdefault(run, {})[case] = r
+    # 真牙分割可疑（近远中宽超出该牙位正常 0.6–1.6 倍，如两颗分成一颗）的病例不进平均
+    sus = {}
+    for d in jobs:
+        if d.name in sus:
+            continue
+        nb = {s: trimesh.load(d / f"{s}.ply", process=False) for s in ("mesial", "distal") if (d / f"{s}.ply").exists()}
+        r = reference_suspect(int(d.name.split("_")[1]), trimesh.load(d / "real.ply", process=False), np.load(d / "up.npy"),
+                              nb.get("mesial"), nb.get("distal"))
+        sus[d.name] = r
+    bad = sorted({n.rsplit("_", 1)[0] for n, r in sus.items() if r["ref_suspect"]})
+    print("真牙可疑、不进平均：" + (", ".join(f"{b}（近远中 {sus[b + '_truth']['ref_md_mm'] if b + '_truth' in sus else '?'} mm）" for b in bad) or "无"))
+    json.dump(sus, open(ROOT.parent / "ref_suspect.json", "w"))
     keys = ["ref_height", "ref_rmse_all", "ref_rmse_fixed", "ref_rmse_0_2", "ref_rmse_2_4", "ref_rmse_4_5p5"]
     for mode in ("truth", "auto"):
         common = set.intersection(*[{c for c, r in res[run].items() if c.endswith(mode) and "error" not in r} for run in runs])
+        common = {c for c in common if not sus.get(c, {}).get("ref_suspect")}
         print(f"== {mode} n={len(common)}")
         for k in keys:
             vals = []

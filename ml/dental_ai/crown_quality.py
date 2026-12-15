@@ -373,3 +373,32 @@ def score_crown(
         row["ref_fossa_err"] = (float(np.linalg.norm(marks["fossa"] - real["fossa"]))
                                 if marks["fossa"] is not None and real["fossa"] is not None else None)
     return row
+
+
+# 各牙位天然牙冠近远中宽（mm，教科书均值）。评分卡的“真牙”来自分割，两颗牙被分成一颗时近远中宽会翻倍，
+# 拿它当真值会让分数失真（F5433 15 号：14.5 mm）。超出正常的 0.6–1.6 倍就标为可疑、不进平均。
+MD_WIDTH = {1: 8.5, 2: 6.5, 3: 7.5, 4: 7.0, 5: 6.8, 6: 10.5, 7: 9.5, 8: 8.5}
+MD_WIDTH_LOWER = {1: 5.0, 2: 5.5, 3: 7.0, 4: 7.0, 5: 7.0, 6: 11.0, 7: 10.5, 8: 10.0}
+
+
+def reference_suspect(fdi: int, reference, up, mesial=None, distal=None, lo: float = 0.6, hi: float = 1.6) -> dict:
+    """真牙（分割得到）的近远中宽是否在该牙位正常范围内。近远中方向取两侧邻牙中心连线（去掉咬合方向分量）。
+    返回 {"ref_md_mm", "ref_md_ratio", "ref_suspect"}；邻牙都没有时只按最长水平轴量。"""
+    v = np.asarray(reference.vertices if hasattr(reference, "vertices") else reference, float)
+    u = np.asarray(up, float)
+    u = u / np.linalg.norm(u)
+    c = v.mean(0)
+    cs = [np.asarray(m.vertices if hasattr(m, "vertices") else m, float).mean(0) for m in (mesial, distal) if m is not None]
+    if len(cs) == 2:
+        md = cs[1] - cs[0]
+    elif len(cs) == 1:
+        md = cs[0] - c
+    else:
+        h = (v - c) - np.outer((v - c) @ u, u)
+        md = np.linalg.eigh(h.T @ h)[1][:, -1]
+    md = md - (md @ u) * u
+    md = md / np.linalg.norm(md)
+    w = float(np.ptp(v @ md))
+    table = MD_WIDTH if int(fdi) // 10 in (1, 2, 5, 6) else MD_WIDTH_LOWER
+    ratio = w / table.get(int(fdi) % 10, 8.0)
+    return {"ref_md_mm": round(w, 2), "ref_md_ratio": round(ratio, 2), "ref_suspect": bool(ratio > hi or ratio < lo)}
