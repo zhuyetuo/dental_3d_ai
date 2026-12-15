@@ -101,6 +101,29 @@ def jitter_rim(rim):
     return torch.gather(out, 1, idx[..., None].expand(-1, -1, 3))
 
 
+def scale_rim(rim):
+    """训练时把颈缘线输入整体缩小 / 下移（目标牙冠不变），让模型学到“颈缘窄 ≠ 牙冠小”。
+    真实预备体颈缘比天然牙颈线窄、低：两条水平轴各自缩放、整体沿牙轴下移。环境变量控制，默认关：
+    SHAPE_MSCALE_P=比例  SHAPE_MSCALE_LO / _HI=缩放范围（默认 0.78–1.05）  SHAPE_MSCALE_DROP=最多下移 mm（默认 1.0）"""
+    import os
+
+    import torch
+
+    p = float(os.environ.get("SHAPE_MSCALE_P", "0"))
+    if p <= 0:
+        return rim
+    lo, hi = float(os.environ.get("SHAPE_MSCALE_LO", "0.78")), float(os.environ.get("SHAPE_MSCALE_HI", "1.05"))
+    drop = float(os.environ.get("SHAPE_MSCALE_DROP", "1.0"))
+    b, dev = rim.shape[0], rim.device
+    on = (torch.rand(b, 1, 1, device=dev) < p).float()
+    s = lo + (hi - lo) * torch.rand(b, 1, 3, device=dev)
+    s[..., 2] = 1.0
+    c = rim.mean(dim=1, keepdim=True)
+    out = c + (rim - c) * s
+    out[..., 2] = out[..., 2] - drop * torch.rand(b, 1, device=dev)
+    return on * out + (1 - on) * rim
+
+
 # ---------------------------------------------------------------- 缓存
 
 
@@ -840,7 +863,7 @@ def train(cache: Path | list[Path], out: Path, epochs: int, batch_size: int, lr:
             ant, has_ant = ant.to(device), has_ant.to(device)
             if margin:  # 颈缘线 = 真牙的边界环 + 扰动，一部分样本不给
                 has_m = (torch.rand(len(rim), device=device) > MARGIN_DROP).float()
-                rim_in = jitter_rim(rim)
+                rim_in = jitter_rim(scale_rim(rim))
             else:
                 has_m = rim_in = None
             w_gt = curvature_weights(gt, curv_weight) if curv_weight else None  # 曲率权重在编译的函数外面算（特征值分解）
